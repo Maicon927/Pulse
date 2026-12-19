@@ -6,6 +6,7 @@
 - SUBSCRIPTION_PRICE_STARS: цена подписки в звёздах Telegram (по умолчанию 100)
 - SUBSCRIPTION_DAYS: длительность подписки в днях (по умолчанию 30)
 - ADMIN_CHAT_ID: ID администратора (опционально, для команды /grant)
+- DATABASE_URL: строка подключения PostgreSQL (Neon / Supabase) для постоянного хранения
 - PORT: порт веб-сервера (Render задаёт автоматически)
 """
 
@@ -25,6 +26,14 @@ from flask import Flask, jsonify, request
 import requests
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay_state.db")
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+USE_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+if USE_POSTGRES:
+    if DATABASE_URL.startswith("postgres://"):
+        DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+    import psycopg2  # type: ignore
+    from psycopg2.extras import RealDictCursor  # type: ignore
+
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 ALLOWED_HWIDS_RAW = os.environ.get("ALLOWED_HWIDS", "").strip()
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
@@ -34,45 +43,68 @@ SUBSCRIPTION_DAYS = int(os.environ.get("SUBSCRIPTION_DAYS", "30") or "30")
 _db_lock = threading.RLock()
 
 
-def _get_conn() -> sqlite3.Connection:
+class _PgConnWrapper:
+    """Лёгкая обёртка над psycopg2 с интерфейсом, совместимым с sqlite3.Connection."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> Any:
+        pg_sql = sql.replace("?", "%s")
+        cur = self._conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(pg_sql, params)
+        return cur
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def _get_conn() -> Any:
+    if USE_POSTGRES:
+        return _PgConnWrapper(psycopg2.connect(DATABASE_URL, connect_timeout=10))
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def _init_db() -> None:
+    id_col = "SERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    real_type = "DOUBLE PRECISION" if USE_POSTGRES else "REAL"
     with _db_lock:
         conn = _get_conn()
         try:
             conn.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS bindings (
                     hwid TEXT PRIMARY KEY,
                     chat_id TEXT NOT NULL,
                     commands_json TEXT NOT NULL DEFAULT '[]',
-                    last_seen REAL NOT NULL DEFAULT 0
+                    last_seen {real_type} NOT NULL DEFAULT 0
                 )
                 """
             )
             conn.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS command_queue (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id {id_col},
                     hwid TEXT NOT NULL,
                     chat_id TEXT NOT NULL,
                     command TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
-                    created_at REAL NOT NULL
+                    created_at {real_type} NOT NULL
                 )
                 """
             )
             conn.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS subscriptions (
                     hwid TEXT PRIMARY KEY,
                     chat_id TEXT NOT NULL DEFAULT '',
-                    expires_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
+                    expires_at {real_type} NOT NULL,
+                    updated_at {real_type} NOT NULL
                 )
                 """
             )
@@ -247,6 +279,13 @@ def _enqueue_command(hwid: str, chat_id: str, command: str) -> int:
     with _db_lock:
         conn = _get_conn()
         try:
+            if USE_POSTGRES:
+                row = conn.execute(
+                    "INSERT INTO command_queue (hwid, chat_id, command, status, created_at) VALUES (?, ?, ?, 'pending', ?) RETURNING id",
+                    (hwid, str(chat_id), command, time.time()),
+                ).fetchone()
+                conn.commit()
+                return int(row["id"])
             cur = conn.execute(
                 "INSERT INTO command_queue (hwid, chat_id, command, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
                 (hwid, str(chat_id), command, time.time()),
@@ -264,7 +303,11 @@ app = Flask("PulseRenderRelay")
 @app.route("/", methods=["GET"])
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"ok": True, "service": "Pulse Render Relay"}), 200
+    return jsonify({
+        "ok": True,
+        "service": "Pulse Render Relay",
+        "storage": "postgres" if USE_POSTGRES else "sqlite",
+    }), 200
 
 
 @app.route("/api/hwid/check", methods=["POST"])
