@@ -575,15 +575,16 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
         parts = text.split()
         if len(parts) >= 3:
             target_hwid = parts[1].strip()
+            raw_days = parts[2].strip().lower().rstrip("dд")
             try:
-                days = int(parts[2])
+                days = int(raw_days)
             except ValueError:
-                _tg_send(chat_id, "Формат: /grant <HWID> <дней>")
+                _tg_send(chat_id, "Формат: /grant <HWID> <дней> (например: /grant <HWID> 30)")
                 return
             info = _extend_subscription(target_hwid, "", days=days)
             _tg_send(chat_id, f"Выдано для {target_hwid}: {info['message']}")
         else:
-            _tg_send(chat_id, "Формат: /grant <HWID> <дней>")
+            _tg_send(chat_id, "Формат: /grant <HWID> <дней> (например: /grant <HWID> 30)")
         return
 
     if lower.startswith("/bind "):
