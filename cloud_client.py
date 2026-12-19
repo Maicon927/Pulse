@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 import requests
 
-from core import CommandExecutor, DataStore
+from core import CommandExecutor, DataStore, capture_screenshot_jpeg, get_system_telemetry
 import hwid as hwid_mod
 
 
@@ -32,6 +32,7 @@ class CloudRelayClient:
         self._thread: threading.Thread | None = None
         self._last_synced_hash: str = ""
         self._last_sub_check: float = 0.0
+        self._last_telemetry_sent: float = 0.0
         self.subscription_info: dict[str, Any] | None = None
 
     def _log(self, msg: str, level: str = "info") -> None:
@@ -115,6 +116,7 @@ class CloudRelayClient:
 
         self._stop_event.clear()
         self._last_sub_check = 0.0
+        self._last_telemetry_sent = 0.0
         self._thread = threading.Thread(target=self._loop, name="PulseCloudRelay", daemon=True)
         self._thread.start()
         self._log("Подключён облачный бот (Render)", "info")
@@ -148,6 +150,10 @@ class CloudRelayClient:
                 self._stop_event.wait(10.0)
                 continue
 
+            if now - self._last_telemetry_sent >= 30.0:
+                self._last_telemetry_sent = now
+                self._send_telemetry(base_url, hwid)
+
             self.sync_commands(force=False)
             try:
                 resp = requests.get(
@@ -172,10 +178,70 @@ class CloudRelayClient:
 
             self._stop_event.wait(self.interval)
 
+    def _send_telemetry(self, base_url: str, hwid: str) -> None:
+        try:
+            payload = get_system_telemetry()
+            payload["hwid"] = hwid
+            requests.post(f"{base_url}/api/telemetry", json=payload, timeout=6.0)
+        except requests.RequestException:
+            pass
+
     def _process_task(self, base_url: str, task: dict) -> None:
         cmd_name = str(task.get("command", "")).strip()
         if not cmd_name:
             return
+        if cmd_name.lower() == "__sys__:screen":
+            self._log("Запрос скриншота из Telegram", "info")
+            ok_img, data_or_err = capture_screenshot_jpeg()
+            if ok_img and isinstance(data_or_err, (bytes, bytearray)):
+                try:
+                    tel = get_system_telemetry()
+                    parts = ["Скриншот экрана (Pulse)"]
+                    if tel.get("cpu") is not None:
+                        parts.append(f"CPU: {tel['cpu']:.0f}%")
+                    if tel.get("ram_pct") is not None:
+                        parts.append(f"RAM: {tel['ram_pct']:.0f}%")
+                    caption = " • ".join(parts)
+                    resp = requests.post(
+                        f"{base_url}/api/photo",
+                        data={
+                            "hwid": hwid_mod.get_hwid(),
+                            "chat_id": str(task.get("chat_id", "")),
+                            "caption": caption,
+                        },
+                        files={"photo": ("screen.jpg", bytes(data_or_err), "image/jpeg")},
+                        timeout=20.0,
+                    )
+                    ok = resp.status_code == 200
+                    msg = "Скриншот отправлен в Telegram" if ok else f"Ошибка отправки скриншота (HTTP {resp.status_code})"
+                    self._log(msg, "success" if ok else "error")
+                    if not ok:
+                        requests.post(
+                            f"{base_url}/api/result",
+                            json={"id": task.get("id"), "chat_id": task.get("chat_id", ""), "ok": False, "message": msg},
+                            timeout=8.0,
+                        )
+                    else:
+                        requests.post(
+                            f"{base_url}/api/result",
+                            json={"id": task.get("id"), "chat_id": "", "ok": True, "message": ""},
+                            timeout=8.0,
+                        )
+                except requests.RequestException as exc:
+                    self._log(f"Ошибка отправки скриншота: {exc}", "error")
+            else:
+                err_msg = str(data_or_err)
+                self._log(err_msg, "error")
+                try:
+                    requests.post(
+                        f"{base_url}/api/result",
+                        json={"id": task.get("id"), "chat_id": task.get("chat_id", ""), "ok": False, "message": err_msg},
+                        timeout=8.0,
+                    )
+                except requests.RequestException:
+                    pass
+            return
+
         self._log(f"Команда из облачного бота: {cmd_name}", "info")
         ok, message = self.executor.execute_command(cmd_name)
         try:

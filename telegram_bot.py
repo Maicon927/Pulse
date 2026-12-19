@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 import requests
 
-from core import DataStore
+from core import DataStore, capture_screenshot_jpeg, get_system_telemetry
 import hwid as hwid_mod
 import net
 
@@ -78,6 +78,7 @@ class PulseTelegramBot:
                     {"text": "Громкость +", "callback_data": "sys:vol_up"},
                 ],
                 [
+                    {"text": "Скриншот", "callback_data": "sys:screen"},
                     {"text": "Спящий режим", "callback_data": "sys:pc_sleep"},
                 ],
                 [
@@ -165,13 +166,40 @@ class PulseTelegramBot:
         else:
             bat_str = f"{pct}% ({'от сети' if plugged else 'от батареи'})"
         cmds_count = len(self.store.get_commands())
+        tel = get_system_telemetry()
+        extra_lines: list[str] = []
+        if tel.get("cpu") is not None:
+            extra_lines.append(f"• CPU: {tel['cpu']:.0f}%")
+        if tel.get("ram_pct") is not None:
+            used = tel.get("ram_used_gb")
+            total = tel.get("ram_total_gb")
+            if used is not None and total is not None:
+                extra_lines.append(f"• RAM: {tel['ram_pct']:.0f}% ({used:.1f} / {total:.1f} ГБ)")
+            else:
+                extra_lines.append(f"• RAM: {tel['ram_pct']:.0f}%")
+        extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
         return (
-            f"Статус ПК (Pulse):\n"
+            f"Статус ПК (Pulse):{extra_block}\n"
             f"• Интернет: {internet} (пинг: {ping_str})\n"
             f"• Wi-Fi: {ssid}\n"
             f"• Питание: {bat_str}\n"
             f"• Команд в базе: {cmds_count}"
         )
+
+    def _send_screenshot(self, token: str, chat_id: str | int) -> None:
+        ok_img, data_or_err = capture_screenshot_jpeg()
+        if not ok_img or not isinstance(data_or_err, (bytes, bytearray)):
+            self._send_message(token, chat_id, str(data_or_err))
+            return
+        try:
+            requests.post(
+                f"{self._api_base(token)}/sendPhoto",
+                data={"chat_id": chat_id, "caption": "Скриншот экрана (Pulse)"},
+                files={"photo": ("screen.jpg", bytes(data_or_err), "image/jpeg")},
+                timeout=20.0,
+            )
+        except requests.RequestException as exc:
+            self._send_message(token, chat_id, f"Ошибка отправки скриншота: {exc}")
 
     def _is_allowed_chat(self, chat_id: str | int) -> bool:
         allowed_id = str(self.store.get_settings().get("telegram_chat_id", "")).strip()
@@ -192,6 +220,10 @@ class PulseTelegramBot:
             data = str(cb.get("data", ""))
             if data.startswith("sys:"):
                 sys_key = data.split(":", 1)[1].strip()
+                if sys_key == "screen":
+                    self._answer_callback(token, cb_id, "Делаю скриншот...")
+                    self._send_screenshot(token, chat_id)
+                    return
                 self._answer_callback(token, cb_id, "Выполняю...")
                 result = self._execute_via_app_api(f"__sys__:{sys_key}")
                 self._send_message(token, chat_id, result, reply_markup=self._build_pc_control_keyboard())
@@ -248,6 +280,10 @@ class PulseTelegramBot:
                     "Быстрый запуск:",
                     reply_markup=self._build_inline_commands_keyboard(),
                 )
+            return
+
+        if lower in ("/screen", "/screenshot", "скриншот", "скрин"):
+            self._send_screenshot(token, chat_id)
             return
 
         if lower in ("/pc", "/control", "управление пк"):

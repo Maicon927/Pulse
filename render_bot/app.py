@@ -108,6 +108,25 @@ def _init_db() -> None:
                 )
                 """
             )
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS telemetry (
+                    hwid TEXT PRIMARY KEY,
+                    data_json TEXT NOT NULL DEFAULT '{{}}',
+                    updated_at {real_type} NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS sub_reminders (
+                    hwid TEXT PRIMARY KEY,
+                    expires_at {real_type} NOT NULL DEFAULT 0,
+                    reminded_3d INTEGER NOT NULL DEFAULT 0,
+                    reminded_0d INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
             conn.commit()
         finally:
             conn.close()
@@ -409,6 +428,81 @@ def report_result():
     return jsonify({"ok": True}), 200
 
 
+@app.route("/api/telemetry", methods=["POST"])
+def update_telemetry():
+    data = request.get_json(silent=True) or {}
+    hwid = str(data.get("hwid", "")).strip()
+    if not hwid:
+        return jsonify({"ok": False, "error": "HWID обязателен"}), 400
+    if not _is_hwid_allowed(hwid):
+        return jsonify({"ok": False, "error": "HWID не авторизован"}), 403
+    payload = {
+        "cpu": data.get("cpu"),
+        "ram_pct": data.get("ram_pct"),
+        "ram_used_gb": data.get("ram_used_gb"),
+        "ram_total_gb": data.get("ram_total_gb"),
+        "battery_pct": data.get("battery_pct"),
+        "battery_plugged": data.get("battery_plugged"),
+    }
+    now = time.time()
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            conn.execute(
+                """
+                INSERT INTO telemetry (hwid, data_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(hwid) DO UPDATE SET
+                    data_json = excluded.data_json,
+                    updated_at = excluded.updated_at
+                """,
+                (hwid, json.dumps(payload, ensure_ascii=False), now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return jsonify({"ok": True}), 200
+
+
+@app.route("/api/photo", methods=["POST"])
+def upload_photo():
+    hwid = str(request.form.get("hwid", "")).strip()
+    chat_id = str(request.form.get("chat_id", "")).strip()
+    caption = str(request.form.get("caption", "")).strip()
+    photo = request.files.get("photo")
+
+    if not photo:
+        return jsonify({"ok": False, "error": "Файл 'photo' обязателен"}), 400
+    if hwid and not _is_hwid_allowed(hwid):
+        return jsonify({"ok": False, "error": "HWID не авторизован"}), 403
+
+    if not chat_id and hwid:
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                row = conn.execute("SELECT chat_id FROM bindings WHERE LOWER(hwid) = LOWER(?)", (hwid,)).fetchone()
+                if row and row["chat_id"]:
+                    chat_id = str(row["chat_id"]).strip()
+            finally:
+                conn.close()
+
+    if not chat_id:
+        return jsonify({"ok": False, "error": "Chat ID не найден"}), 404
+
+    if TELEGRAM_TOKEN:
+        try:
+            requests.post(
+                _tg_api("sendPhoto"),
+                data={"chat_id": chat_id, "caption": caption},
+                files={"photo": (photo.filename or "screen.jpg", photo.read(), photo.mimetype or "image/jpeg")},
+                timeout=20.0,
+            )
+        except requests.RequestException as exc:
+            return jsonify({"ok": False, "error": f"Ошибка отправки фото в Telegram: {exc}"}), 502
+
+    return jsonify({"ok": True}), 200
+
+
 @app.route("/api/notify", methods=["POST"])
 def notify():
     data = request.get_json(silent=True) or {}
@@ -529,6 +623,7 @@ def _build_pc_control_kb() -> dict[str, Any]:
                 {"text": "Громкость +", "callback_data": "sys:vol_up"},
             ],
             [
+                {"text": "Скриншот", "callback_data": "sys:screen"},
                 {"text": "Спящий режим", "callback_data": "sys:pc_sleep"},
             ],
             [
@@ -546,6 +641,7 @@ SYS_ACTION_LABELS = {
     "vol_up": "Громкость +10%",
     "vol_down": "Громкость −10%",
     "vol_mute": "Без звука (Mute)",
+    "screen": "Скриншот экрана",
     "pc_sleep": "Спящий режим",
     "pc_reboot": "Перезагрузка ПК",
     "pc_shutdown": "Выключение ПК",
@@ -556,6 +652,8 @@ SYS_TEXT_ALIASES = {
     "/volup": "vol_up",
     "/voldown": "vol_down",
     "/mute": "vol_mute",
+    "/screen": "screen",
+    "/screenshot": "screen",
     "/sleep": "pc_sleep",
     "/reboot": "pc_reboot",
     "/shutdown": "pc_shutdown",
@@ -563,6 +661,8 @@ SYS_TEXT_ALIASES = {
     "громкость +": "vol_up",
     "громкость -": "vol_down",
     "без звука": "vol_mute",
+    "скриншот": "screen",
+    "скрин": "screen",
     "спящий режим": "pc_sleep",
     "перезагрузка": "pc_reboot",
     "выключение": "pc_shutdown",
@@ -789,10 +889,38 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
 
     if lower in ("/status", "статус пк"):
         age = time.time() - float(binding["last_seen"] or 0)
-        online = "онлайн" if age < 15 else f"не в сети ({int(age)} с назад)"
+        online = "онлайн" if age < 20 else f"не в сети ({int(age)} с назад)"
+        tel_lines: list[str] = []
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                t_row = conn.execute(
+                    "SELECT data_json, updated_at FROM telemetry WHERE LOWER(hwid) = LOWER(?)",
+                    (binding["hwid"],),
+                ).fetchone()
+            finally:
+                conn.close()
+        if t_row:
+            try:
+                td = json.loads(t_row["data_json"] or "{}")
+                if td.get("cpu") is not None:
+                    tel_lines.append(f"CPU: {td['cpu']:.0f}%")
+                if td.get("ram_pct") is not None:
+                    used = td.get("ram_used_gb")
+                    total = td.get("ram_total_gb")
+                    if used is not None and total is not None:
+                        tel_lines.append(f"RAM: {td['ram_pct']:.0f}% ({used:.1f} / {total:.1f} ГБ)")
+                    else:
+                        tel_lines.append(f"RAM: {td['ram_pct']:.0f}%")
+                if td.get("battery_pct") is not None:
+                    plug = "от сети" if td.get("battery_plugged") else "от батареи"
+                    tel_lines.append(f"Батарея: {td['battery_pct']}% ({plug})")
+            except (ValueError, TypeError):
+                pass
+        extra = ("\n" + "\n".join(tel_lines)) if tel_lines else ""
         _tg_send(
             chat_id,
-            f"ПК: {online}\nHWID: {binding['hwid']}\n{sub_info['message']}\nКоманд: {len(commands)}",
+            f"ПК: {online}{extra}\nHWID: {binding['hwid']}\n{sub_info['message']}\nКоманд: {len(commands)}",
             _build_reply_kb(commands),
         )
         return
@@ -829,10 +957,92 @@ def _bot_poll_loop() -> None:
             time.sleep(3.0)
 
 
+def _check_subscription_reminders() -> None:
+    """Отправляет уведомление в Telegram за 3 дня до окончания и при истечении подписки."""
+    if not TELEGRAM_TOKEN:
+        return
+    now = time.time()
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            subs = conn.execute(
+                """
+                SELECT s.hwid, s.expires_at, COALESCE(NULLIF(s.chat_id, ''), b.chat_id) AS target_chat
+                FROM subscriptions s
+                LEFT JOIN bindings b ON LOWER(b.hwid) = LOWER(s.hwid)
+                """
+            ).fetchall()
+            for row in subs:
+                hwid = row["hwid"]
+                expires_at = float(row["expires_at"])
+                target_chat = str(row["target_chat"] or "").strip()
+                if not target_chat or _is_whitelisted_hwid(hwid):
+                    continue
+
+                rem = conn.execute(
+                    "SELECT expires_at, reminded_3d, reminded_0d FROM sub_reminders WHERE LOWER(hwid) = LOWER(?)",
+                    (hwid,),
+                ).fetchone()
+                if rem and abs(float(rem["expires_at"]) - expires_at) < 60:
+                    r3, r0 = int(rem["reminded_3d"]), int(rem["reminded_0d"])
+                else:
+                    r3, r0 = 0, 0
+
+                left = expires_at - now
+                changed = False
+                if left <= 0 and not r0:
+                    _tg_send(
+                        target_chat,
+                        f"Подписка Pulse истекла ({_format_expiry_date(expires_at)}).\n"
+                        f"Продлите доступ, чтобы снова управлять ПК ({SUBSCRIPTION_PRICE_STARS} ⭐ / {SUBSCRIPTION_DAYS} дн.).",
+                        _build_buy_kb(),
+                    )
+                    r0 = 1
+                    r3 = 1
+                    changed = True
+                elif 0 < left <= 3 * 86400 and not r3:
+                    days_left = max(1, math.ceil(left / 86400))
+                    _tg_send(
+                        target_chat,
+                        f"Подписка Pulse заканчивается через {days_left} дн. ({_format_expiry_date(expires_at)}).\n"
+                        f"Вы можете продлить её заранее — дни сложатся.",
+                        _build_buy_kb(),
+                    )
+                    r3 = 1
+                    changed = True
+
+                if changed:
+                    conn.execute(
+                        """
+                        INSERT INTO sub_reminders (hwid, expires_at, reminded_3d, reminded_0d)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(hwid) DO UPDATE SET
+                            expires_at = excluded.expires_at,
+                            reminded_3d = excluded.reminded_3d,
+                            reminded_0d = excluded.reminded_0d
+                        """,
+                        (hwid, expires_at, r3, r0),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _reminder_loop() -> None:
+    while True:
+        try:
+            _check_subscription_reminders()
+        except Exception:
+            pass
+        time.sleep(1800.0)
+
+
 def start_bot_thread() -> None:
     if TELEGRAM_TOKEN:
         t = threading.Thread(target=_bot_poll_loop, name="RenderTelegramBot", daemon=True)
         t.start()
+        r = threading.Thread(target=_reminder_loop, name="RenderSubReminders", daemon=True)
+        r.start()
 
 
 start_bot_thread()

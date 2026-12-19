@@ -374,6 +374,44 @@ def minimize_window_by_target(target: str) -> tuple[bool, str]:
     return False, f"Окно '{target}' не найдено"
 
 
+def capture_screenshot_jpeg(quality: int = 75) -> tuple[bool, bytes | str]:
+    """Делает скриншот экрана и возвращает (True, jpeg_bytes) или (False, текст_ошибки)."""
+    try:
+        import io
+        from PIL import ImageGrab
+
+        img = ImageGrab.grab(all_screens=False)
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
+        return True, buf.getvalue()
+    except Exception as exc:
+        return False, f"Не удалось сделать скриншот: {exc}"
+
+
+def get_system_telemetry() -> dict[str, Any]:
+    """Собирает загрузку CPU, RAM и заряд батареи."""
+    info: dict[str, Any] = {}
+    try:
+        info["cpu"] = round(float(psutil.cpu_percent(interval=0.2)), 1)
+    except Exception:
+        pass
+    try:
+        vm = psutil.virtual_memory()
+        info["ram_pct"] = round(float(vm.percent), 1)
+        info["ram_used_gb"] = round(vm.used / (1024 ** 3), 1)
+        info["ram_total_gb"] = round(vm.total / (1024 ** 3), 1)
+    except Exception:
+        pass
+    try:
+        bat = psutil.sensors_battery()
+        if bat is not None:
+            info["battery_pct"] = int(bat.percent)
+            info["battery_plugged"] = bool(bat.power_plugged)
+    except Exception:
+        pass
+    return info
+
+
 def _tap_virtual_key(vk_code: int, times: int = 1) -> None:
     user32 = ctypes.windll.user32
     KEYEVENTF_KEYUP = 0x0002
