@@ -576,15 +576,29 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
         if not ADMIN_CHAT_ID or chat_id != ADMIN_CHAT_ID:
             _tg_send(chat_id, f"Команда /grant доступна только администратору (ваш Chat ID: {chat_id}).")
             return
-        match = re.match(r"^/grant(?:@\w+)?\s+(\S+)\s+(\d+)\s*[dд]?\s*$", text, re.IGNORECASE)
-        if not match:
+        cleaned = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text).replace("\u00a0", " ")
+        tokens = cleaned.split()
+        # Убираем /grant или /grant@BotName
+        args = tokens[1:] if tokens else []
+        target_hwid = ""
+        days: int | None = None
+        for tok in args:
+            if days is None and re.fullmatch(r"\d+(?:[dд]|дн|дней|день|дня)?", tok, re.IGNORECASE):
+                m_num = re.match(r"(\d+)", tok)
+                if m_num:
+                    days = int(m_num.group(1))
+                    continue
+            if not target_hwid:
+                target_hwid = tok.strip("<>\"'`,;")
+
+        if not target_hwid or days is None or days <= 0:
             _tg_send(
                 chat_id,
-                "Формат: /grant <HWID> <дней>\nПример: /grant c755eb14-5fc7-4522-8011-b3044de90e2b 30",
+                f"Формат: /grant <HWID> <дней>\n"
+                f"Пример: /grant c755eb14-5fc7-4522-8011-b3044de90e2b 30\n"
+                f"Получено: {cleaned!r}",
             )
             return
-        target_hwid = match.group(1).strip()
-        days = int(match.group(2))
         info = _extend_subscription(target_hwid, "", days=days)
         _tg_send(chat_id, f"Выдано для {target_hwid}: {info['message']}")
         return
