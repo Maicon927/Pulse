@@ -24,6 +24,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "theme": "dark",
     "telegram_token": "",
     "telegram_chat_id": "",
+    "render_url": "",
     "hwid_check_url": "",
     "server_port": 5000,
 }

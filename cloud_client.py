@@ -1,0 +1,138 @@
+"""Клиент облачного реле (Render): синхронизация команд и опрос очереди из Telegram-бота."""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Callable
+
+import requests
+
+from core import CommandExecutor, DataStore
+import hwid as hwid_mod
+
+
+class CloudRelayClient:
+    """Фоновый клиент для связи десктопного Pulse с 24/7 ботом на Render."""
+
+    def __init__(
+        self,
+        store: DataStore,
+        executor: CommandExecutor,
+        log_fn: Callable[[str, str], None] | None = None,
+        interval: float = 2.5,
+    ) -> None:
+        self.store = store
+        self.executor = executor
+        self.log_fn = log_fn
+        self.interval = interval
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_synced_hash: str = ""
+
+    def _log(self, msg: str, level: str = "info") -> None:
+        if self.log_fn:
+            try:
+                self.log_fn(msg, level)
+            except Exception:
+                pass
+
+    def _get_base_url(self) -> str:
+        url = str(self.store.get_settings().get("render_url", "")).strip().rstrip("/")
+        return url
+
+    def sync_commands(self, force: bool = False) -> bool:
+        base_url = self._get_base_url()
+        if not base_url:
+            return False
+
+        hwid = hwid_mod.get_hwid()
+        if not hwid:
+            return False
+
+        commands = [c.get("name", "") for c in self.store.get_commands() if c.get("name")]
+        chat_id = str(self.store.get_settings().get("telegram_chat_id", "")).strip()
+        sig = f"{base_url}|{chat_id}|{'|'.join(commands)}"
+        if not force and sig == self._last_synced_hash:
+            return True
+
+        try:
+            resp = requests.post(
+                f"{base_url}/api/sync_commands",
+                json={"hwid": hwid, "chat_id": chat_id, "commands": commands},
+                timeout=8.0,
+            )
+            if resp.status_code == 200:
+                self._last_synced_hash = sig
+                return True
+        except requests.RequestException:
+            pass
+        return False
+
+    def start(self) -> bool:
+        if not self._get_base_url():
+            return False
+        if self._thread and self._thread.is_alive():
+            return True
+
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._loop, name="PulseCloudRelay", daemon=True)
+        self._thread.start()
+        self._log("Подключён облачный бот (Render)", "info")
+        return True
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+    def restart(self) -> None:
+        self.stop()
+        self._last_synced_hash = ""
+        self.start()
+
+    def _loop(self) -> None:
+        hwid = hwid_mod.get_hwid()
+        while not self._stop_event.is_set():
+            base_url = self._get_base_url()
+            if not base_url or not hwid:
+                break
+
+            self.sync_commands(force=False)
+            try:
+                resp = requests.get(
+                    f"{base_url}/api/poll",
+                    params={"hwid": hwid},
+                    timeout=8.0,
+                )
+                if resp.status_code == 200:
+                    tasks = resp.json().get("tasks", [])
+                    for task in tasks:
+                        self._process_task(base_url, task)
+            except requests.RequestException:
+                pass
+            except Exception as exc:
+                self._log(f"Ошибка опроса Render: {exc}", "error")
+
+            self._stop_event.wait(self.interval)
+
+    def _process_task(self, base_url: str, task: dict) -> None:
+        cmd_name = str(task.get("command", "")).strip()
+        if not cmd_name:
+            return
+        self._log(f"Команда из облачного бота: {cmd_name}", "info")
+        ok, message = self.executor.execute_command(cmd_name)
+        try:
+            requests.post(
+                f"{base_url}/api/result",
+                json={
+                    "id": task.get("id"),
+                    "chat_id": task.get("chat_id", ""),
+                    "ok": ok,
+                    "message": message,
+                },
+                timeout=8.0,
+            )
+        except requests.RequestException:
+            pass

@@ -21,6 +21,7 @@ import hwid as hwid_mod
 from monitor import TRIGGER_TREE, TriggerMonitor
 from server import PulseServer
 from telegram_bot import PulseTelegramBot
+from cloud_client import CloudRelayClient
 
 THEMES: dict[str, dict[str, str]] = {
     "dark": {
@@ -445,6 +446,7 @@ class SettingsDialog(tk.Toplevel):
         settings = store.get_settings()
         self.var_tg_token = tk.StringVar(value=settings.get("telegram_token", ""))
         self.var_tg_chat = tk.StringVar(value=settings.get("telegram_chat_id", ""))
+        self.var_render_url = tk.StringVar(value=settings.get("render_url", ""))
         self.var_hwid_url = tk.StringVar(value=settings.get("hwid_check_url", ""))
         self.local_hwid = hwid_mod.get_hwid() or "не определён"
 
@@ -458,12 +460,15 @@ class SettingsDialog(tk.Toplevel):
         tk.Label(frame, text="Telegram Chat ID:").grid(row=1, column=0, sticky="w", pady=4)
         tk.Entry(frame, textvariable=self.var_tg_chat).grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
 
-        tk.Label(frame, text="URL проверки HWID:").grid(row=2, column=0, sticky="w", pady=4)
-        tk.Entry(frame, textvariable=self.var_hwid_url).grid(row=2, column=1, sticky="ew", pady=4, padx=(8, 0))
+        tk.Label(frame, text="URL облачного бота (Render):").grid(row=2, column=0, sticky="w", pady=4)
+        tk.Entry(frame, textvariable=self.var_render_url).grid(row=2, column=1, sticky="ew", pady=4, padx=(8, 0))
 
-        tk.Label(frame, text="Локальный HWID:").grid(row=3, column=0, sticky="w", pady=4)
+        tk.Label(frame, text="URL проверки HWID:").grid(row=3, column=0, sticky="w", pady=4)
+        tk.Entry(frame, textvariable=self.var_hwid_url).grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        tk.Label(frame, text="Локальный HWID:").grid(row=4, column=0, sticky="w", pady=4)
         hwid_box = tk.Frame(frame)
-        hwid_box.grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
+        hwid_box.grid(row=4, column=1, sticky="ew", pady=4, padx=(8, 0))
         hwid_entry = tk.Entry(hwid_box)
         hwid_entry.insert(0, self.local_hwid)
         hwid_entry.configure(state="readonly")
@@ -471,7 +476,7 @@ class SettingsDialog(tk.Toplevel):
         _make_button(hwid_box, "Проверить", self._check_hwid).pack(side="left", padx=(6, 0))
 
         btns = tk.Frame(frame)
-        btns.grid(row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        btns.grid(row=5, column=0, columnspan=2, sticky="e", pady=(14, 0))
         _make_button(btns, "Отмена", self.destroy).pack(side="right", padx=(8, 0))
         _make_button(btns, "Сохранить", self._save, accent=True).pack(side="right")
 
@@ -490,6 +495,7 @@ class SettingsDialog(tk.Toplevel):
         settings = self.store.get_settings()
         settings["telegram_token"] = self.var_tg_token.get().strip()
         settings["telegram_chat_id"] = self.var_tg_chat.get().strip()
+        settings["render_url"] = self.var_render_url.get().strip()
         settings["hwid_check_url"] = self.var_hwid_url.get().strip()
         self.store.save_settings(settings)
         self.log_fn("Настройки сохранены", "info")
@@ -952,6 +958,7 @@ class PulseApp:
             on_webhooks_changed=lambda: self.root.after(0, self.refresh_webhooks),
         )
         self.tg_bot = PulseTelegramBot(self.store, log_fn=self.log)
+        self.cloud_client = CloudRelayClient(self.store, self.executor, log_fn=self.log)
 
         self._build_ui()
         self.apply_theme(self.current_theme_name, save=False)
@@ -965,6 +972,7 @@ class PulseApp:
         self.monitor.start()
         self.log("Мониторинг триггеров запущен", "info")
         self.tg_bot.start()
+        self.cloud_client.start()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -1168,13 +1176,17 @@ class PulseApp:
         self.log(msg, "success" if ok else "error")
         self._update_autostart_button()
 
+    def _on_settings_saved(self) -> None:
+        self.tg_bot.restart()
+        self.cloud_client.restart()
+
     def _open_settings(self) -> None:
         SettingsDialog(
             self.root,
             self.store,
             THEMES[self.current_theme_name],
             self.log,
-            on_saved=self.tg_bot.restart,
+            on_saved=self._on_settings_saved,
         )
 
     # --- Приложения ---
@@ -1243,6 +1255,8 @@ class PulseApp:
             if act_preview:
                 summary += f" — {act_preview}"
             self.cmd_tree.insert("", "end", values=(cmd.get("name", ""), summary))
+        import threading
+        threading.Thread(target=self.cloud_client.sync_commands, kwargs={"force": True}, daemon=True).start()
 
     def _add_command(self) -> None:
         def on_save(cmd_data: dict[str, Any]) -> None:
@@ -1352,6 +1366,7 @@ class PulseApp:
         threading.Thread(target=_run, daemon=True).start()
 
     def _on_close(self) -> None:
+        self.cloud_client.stop()
         self.tg_bot.stop()
         self.monitor.stop()
         self.server.stop()
