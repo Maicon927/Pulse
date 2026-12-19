@@ -159,6 +159,7 @@ class TriggerMonitor:
         self._fired_states: dict[str, bool] = {}
         self._tick_count = 0
         self._last_speed_check = 0.0
+        self.paused = False
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -258,6 +259,8 @@ class TriggerMonitor:
             self._stop_event.wait(self.interval)
 
     def _tick(self) -> None:
+        if self.paused:
+            return
         self._tick_count += 1
         triggers = self.store.get_triggers()
         if not triggers:

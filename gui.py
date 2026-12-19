@@ -1221,7 +1221,14 @@ class PulseApp:
             on_webhooks_changed=lambda: self.root.after(0, self.refresh_webhooks),
         )
         self.tg_bot = PulseTelegramBot(self.store, log_fn=self.log)
-        self.cloud_client = CloudRelayClient(self.store, self.executor, log_fn=self.log)
+        self.cloud_client = CloudRelayClient(
+            self.store,
+            self.executor,
+            log_fn=self.log,
+            on_subscription_changed=lambda info: self.root.after(0, lambda i=info: self._on_subscription_update(i)),
+        )
+        self._subscription_info: dict[str, Any] | None = None
+        self._lock_overlay: tk.Frame | None = None
 
         self._build_ui()
         self.apply_theme(self.current_theme_name, save=False)
@@ -1265,6 +1272,11 @@ class PulseApp:
         sub_lbl._pulse_panel = True  # type: ignore[attr-defined]
         sub_lbl._pulse_muted = True  # type: ignore[attr-defined]
         sub_lbl.pack(side="left", padx=(8, 0))
+
+        self.lbl_sub_status = tk.Label(self.header, text="Подписка: проверка…", font=("Segoe UI", 9, "bold"))
+        self.lbl_sub_status._pulse_panel = True  # type: ignore[attr-defined]
+        self.lbl_sub_status._pulse_muted = True  # type: ignore[attr-defined]
+        self.lbl_sub_status.pack(side="left", padx=(14, 0))
 
         self.btn_theme = _make_button(self.header, "Тема", self.toggle_theme, on_panel=True, radius=8, padx=13, pady=5)
         self.btn_theme.pack(side="right")
@@ -1420,6 +1432,11 @@ class PulseApp:
 
         self._icon = _create_pulse_icon(t["accent"], t["bg"])
         self.root.iconphoto(True, self._icon)
+
+        if self._subscription_info is not None:
+            self._update_subscription_label(self._subscription_info)
+        if self._lock_overlay is not None:
+            _apply_widget_theme_recursive(self._lock_overlay, t)
 
         if getattr(self, "_tray_icon", None) is not None and HAS_TRAY:
             try:
@@ -1662,6 +1679,93 @@ class PulseApp:
             self.log(msg, "success" if ok else "error")
 
         threading.Thread(target=_run, daemon=True).start()
+
+    # --- Подписка ---
+    def _update_subscription_label(self, info: dict[str, Any]) -> None:
+        t = THEMES[self.current_theme_name]
+        if info.get("lifetime"):
+            text = "Лицензия: бессрочно"
+            color = t["accent"]
+        elif info.get("active"):
+            days = info.get("days_left")
+            if days is not None:
+                text = f"Подписка: {days} дн."
+                color = t["error"] if days <= 3 else t["success"]
+            else:
+                text = "Подписка активна"
+                color = t["success"]
+        else:
+            text = "Подписка истекла" if info.get("expired") else "Нет подписки"
+            color = t["error"]
+        self.lbl_sub_status.configure(text=text, fg=color, bg=t["panel"])
+
+    def _on_subscription_update(self, info: dict[str, Any]) -> None:
+        self._subscription_info = info
+        self._update_subscription_label(info)
+        active = bool(info.get("active", True))
+        self.monitor.paused = not active
+        if active:
+            self._hide_lock_overlay()
+        else:
+            self._show_lock_overlay(info)
+
+    def _show_lock_overlay(self, info: dict[str, Any]) -> None:
+        if self._lock_overlay is not None:
+            return
+        t = THEMES[self.current_theme_name]
+        overlay = tk.Frame(self.root)
+        overlay.place(relx=0, rely=0, relwidth=1, relheight=1)
+
+        card = RoundedCard(overlay, radius=12, pad=20, fill_key="panel", outer_key="bg", height=250)
+        card.place(relx=0.5, rely=0.5, anchor="center", width=500)
+        inner = card.inner
+        inner.columnconfigure(0, weight=1)
+
+        title = tk.Label(inner, text="Доступ приостановлен", font=FONT_TITLE)
+        title._pulse_panel = True  # type: ignore[attr-defined]
+        title.grid(row=0, column=0, pady=(4, 6))
+
+        msg_text = info.get("message") or "Подписка истекла. Продлите доступ в Telegram-боте (100 звёзд / 30 дней)."
+        msg_lbl = tk.Label(inner, text=msg_text, font=FONT_UI, wraplength=430, justify="center")
+        msg_lbl._pulse_panel = True  # type: ignore[attr-defined]
+        msg_lbl._pulse_muted = True  # type: ignore[attr-defined]
+        msg_lbl.grid(row=1, column=0, pady=(0, 14))
+
+        local_hwid = hwid_mod.get_hwid() or "не определён"
+        hwid_row = tk.Frame(inner)
+        hwid_row._pulse_panel = True  # type: ignore[attr-defined]
+        hwid_row.grid(row=2, column=0, sticky="ew", pady=(0, 14))
+        hwid_row.columnconfigure(0, weight=1)
+        ent = tk.Entry(hwid_row)
+        ent.insert(0, local_hwid)
+        ent.configure(state="readonly")
+        ent.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+
+        def _copy() -> None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(local_hwid)
+            self.log("HWID скопирован в буфер обмена", "info")
+
+        _make_button(hwid_row, "Копировать HWID", _copy, on_panel=True, radius=7, padx=12, pady=4).grid(row=0, column=1)
+
+        btn_row = tk.Frame(inner)
+        btn_row._pulse_panel = True  # type: ignore[attr-defined]
+        btn_row.grid(row=3, column=0)
+
+        def _recheck() -> None:
+            threading.Thread(target=self.cloud_client.check_subscription, daemon=True).start()
+
+        _make_button(btn_row, "Проверить оплату", _recheck, accent=True, on_panel=True, radius=9).pack(side="left", padx=(0, 8))
+        _make_button(btn_row, "Выход", self._on_close, on_panel=True, radius=7).pack(side="left")
+
+        self._lock_overlay = overlay
+        _apply_widget_theme_recursive(overlay, t)
+        title.configure(fg=t["error"])
+
+    def _hide_lock_overlay(self) -> None:
+        if self._lock_overlay is not None:
+            self._lock_overlay.destroy()
+            self._lock_overlay = None
 
     def _start_tray(self) -> None:
         if not HAS_TRAY:

@@ -2,14 +2,18 @@
 
 Переменные окружения (Render Environment):
 - TELEGRAM_TOKEN: токен Telegram-бота (обязательно)
-- ALLOWED_HWIDS: список разрешённых HWID через запятую (опционально; если пусто — пускает всех)
-- ADMIN_CHAT_ID: ID администратора (опционально)
+- ALLOWED_HWIDS: HWID с бессрочным доступом через запятую (опционально)
+- SUBSCRIPTION_PRICE_STARS: цена подписки в звёздах Telegram (по умолчанию 100)
+- SUBSCRIPTION_DAYS: длительность подписки в днях (по умолчанию 30)
+- ADMIN_CHAT_ID: ID администратора (опционально, для команды /grant)
 - PORT: порт веб-сервера (Render задаёт автоматически)
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -23,6 +27,8 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay_state.
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 ALLOWED_HWIDS_RAW = os.environ.get("ALLOWED_HWIDS", "").strip()
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
+SUBSCRIPTION_PRICE_STARS = int(os.environ.get("SUBSCRIPTION_PRICE_STARS", "100") or "100")
+SUBSCRIPTION_DAYS = int(os.environ.get("SUBSCRIPTION_DAYS", "30") or "30")
 
 _db_lock = threading.RLock()
 
@@ -59,6 +65,16 @@ def _init_db() -> None:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS subscriptions (
+                    hwid TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL DEFAULT '',
+                    expires_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
             conn.commit()
         finally:
             conn.close()
@@ -67,11 +83,128 @@ def _init_db() -> None:
 _init_db()
 
 
-def _is_hwid_allowed(hwid: str) -> bool:
+def _is_whitelisted_hwid(hwid: str) -> bool:
     if not ALLOWED_HWIDS_RAW:
-        return True
+        return False
     allowed = {item.strip().lower() for item in ALLOWED_HWIDS_RAW.split(",") if item.strip()}
     return hwid.strip().lower() in allowed
+
+
+def _format_expiry_date(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+
+
+def _get_subscription_info(hwid: str) -> dict[str, Any]:
+    clean = (hwid or "").strip()
+    if not clean:
+        return {
+            "active": False,
+            "lifetime": False,
+            "expired": False,
+            "expires_at": None,
+            "days_left": 0,
+            "seconds_left": 0,
+            "price_stars": SUBSCRIPTION_PRICE_STARS,
+            "message": "HWID не указан",
+        }
+
+    if _is_whitelisted_hwid(clean):
+        return {
+            "active": True,
+            "lifetime": True,
+            "expired": False,
+            "expires_at": None,
+            "days_left": None,
+            "seconds_left": None,
+            "price_stars": SUBSCRIPTION_PRICE_STARS,
+            "message": "Бессрочная лицензия",
+        }
+
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT expires_at FROM subscriptions WHERE LOWER(hwid) = LOWER(?)",
+                (clean,),
+            ).fetchone()
+        finally:
+            conn.close()
+
+    now = time.time()
+    if not row:
+        return {
+            "active": False,
+            "lifetime": False,
+            "expired": False,
+            "expires_at": None,
+            "days_left": 0,
+            "seconds_left": 0,
+            "price_stars": SUBSCRIPTION_PRICE_STARS,
+            "message": f"Нет активной подписки. Оформите доступ в Telegram-боте ({SUBSCRIPTION_PRICE_STARS} ⭐ / {SUBSCRIPTION_DAYS} дн.).",
+        }
+
+    expires_at = float(row["expires_at"])
+    seconds_left = int(expires_at - now)
+    if seconds_left <= 0:
+        return {
+            "active": False,
+            "lifetime": False,
+            "expired": True,
+            "expires_at": expires_at,
+            "days_left": 0,
+            "seconds_left": 0,
+            "price_stars": SUBSCRIPTION_PRICE_STARS,
+            "message": f"Подписка истекла ({_format_expiry_date(expires_at)}). Продлите доступ в боте ({SUBSCRIPTION_PRICE_STARS} ⭐ / {SUBSCRIPTION_DAYS} дн.).",
+        }
+
+    days_left = max(1, math.ceil(seconds_left / 86400))
+    return {
+        "active": True,
+        "lifetime": False,
+        "expired": False,
+        "expires_at": expires_at,
+        "days_left": days_left,
+        "seconds_left": seconds_left,
+        "price_stars": SUBSCRIPTION_PRICE_STARS,
+        "message": f"Подписка активна до {_format_expiry_date(expires_at)} (осталось {days_left} дн.)",
+    }
+
+
+def _extend_subscription(hwid: str, chat_id: str, days: int = SUBSCRIPTION_DAYS) -> dict[str, Any]:
+    now = time.time()
+    clean = hwid.strip()
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            row = conn.execute(
+                "SELECT hwid, expires_at FROM subscriptions WHERE LOWER(hwid) = LOWER(?)",
+                (clean,),
+            ).fetchone()
+            base_ts = now
+            target_hwid = clean
+            if row:
+                target_hwid = row["hwid"]
+                base_ts = max(now, float(row["expires_at"]))
+            new_expires = base_ts + max(1, days) * 86400
+            conn.execute(
+                """
+                INSERT INTO subscriptions (hwid, chat_id, expires_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(hwid) DO UPDATE SET
+                    chat_id = CASE WHEN excluded.chat_id != '' THEN excluded.chat_id ELSE subscriptions.chat_id END,
+                    expires_at = excluded.expires_at,
+                    updated_at = excluded.updated_at
+                """,
+                (target_hwid, str(chat_id or ""), new_expires, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return _get_subscription_info(clean)
+
+
+def _is_hwid_allowed(hwid: str) -> bool:
+    return bool(_get_subscription_info(hwid)["active"])
 
 
 def _upsert_binding(hwid: str, chat_id: str | None = None, commands: list[str] | None = None) -> None:
@@ -138,12 +271,20 @@ def check_hwid():
     data = request.get_json(silent=True) or {}
     hwid = str(data.get("hwid", "")).strip()
     if not hwid:
-        return jsonify({"allowed": False, "message": "HWID не передан"}), 400
-    allowed = _is_hwid_allowed(hwid)
-    return jsonify({
-        "allowed": allowed,
-        "message": "Лицензия активна" if allowed else "HWID не найден в списке лицензий",
-    }), (200 if allowed else 403)
+        return jsonify({"allowed": False, "active": False, "message": "HWID не передан"}), 400
+    info = _get_subscription_info(hwid)
+    info["allowed"] = info["active"]
+    return jsonify(info), (200 if info["active"] else 403)
+
+
+@app.route("/api/subscription", methods=["GET"])
+def get_subscription():
+    hwid = str(request.args.get("hwid", "")).strip()
+    if not hwid:
+        return jsonify({"ok": False, "active": False, "message": "HWID обязателен"}), 400
+    info = _get_subscription_info(hwid)
+    info["ok"] = True
+    return jsonify(info), 200
 
 
 @app.route("/api/sync_commands", methods=["POST"])
@@ -152,8 +293,9 @@ def sync_commands():
     hwid = str(data.get("hwid", "")).strip()
     if not hwid:
         return jsonify({"ok": False, "error": "HWID обязателен"}), 400
-    if not _is_hwid_allowed(hwid):
-        return jsonify({"ok": False, "error": "HWID не авторизован"}), 403
+    info = _get_subscription_info(hwid)
+    if not info["active"]:
+        return jsonify({"ok": False, "error": info["message"], "subscription": info}), 403
 
     chat_id = data.get("chat_id")
     commands = data.get("commands")
@@ -166,7 +308,7 @@ def sync_commands():
         chat_id=str(chat_id).strip() if chat_id else None,
         commands=commands,
     )
-    return jsonify({"ok": True, "count": len(commands)}), 200
+    return jsonify({"ok": True, "count": len(commands), "subscription": info}), 200
 
 
 @app.route("/api/poll", methods=["GET"])
@@ -174,8 +316,9 @@ def poll_commands():
     hwid = str(request.args.get("hwid", "")).strip()
     if not hwid:
         return jsonify({"ok": False, "error": "HWID обязателен"}), 400
-    if not _is_hwid_allowed(hwid):
-        return jsonify({"ok": False, "error": "HWID не авторизован"}), 403
+    info = _get_subscription_info(hwid)
+    if not info["active"]:
+        return jsonify({"ok": False, "error": info["message"], "subscription": info}), 403
 
     with _db_lock:
         conn = _get_conn()
@@ -190,7 +333,7 @@ def poll_commands():
                 ids = ",".join(str(t["id"]) for t in tasks)
                 conn.execute(f"UPDATE command_queue SET status = 'dispatched' WHERE id IN ({ids})")
             conn.commit()
-            return jsonify({"ok": True, "tasks": tasks}), 200
+            return jsonify({"ok": True, "tasks": tasks, "subscription": info}), 200
         finally:
             conn.close()
 
@@ -278,6 +421,46 @@ def _tg_answer_cb(cb_id: str, text: str = "") -> None:
         pass
 
 
+def _tg_send_invoice(chat_id: str | int, hwid: str) -> None:
+    if not TELEGRAM_TOKEN:
+        return
+    payload = {
+        "chat_id": chat_id,
+        "title": f"Подписка Pulse ({SUBSCRIPTION_DAYS} дн.)",
+        "description": f"Доступ к приложению Pulse и Telegram-боту для ПК (HWID: {hwid}) на {SUBSCRIPTION_DAYS} дней.",
+        "payload": f"sub:{hwid}:{SUBSCRIPTION_DAYS}",
+        "provider_token": "",
+        "currency": "XTR",
+        "prices": [
+            {"label": f"Pulse — {SUBSCRIPTION_DAYS} дней", "amount": SUBSCRIPTION_PRICE_STARS},
+        ],
+    }
+    try:
+        requests.post(_tg_api("sendInvoice"), json=payload, timeout=10.0)
+    except requests.RequestException:
+        pass
+
+
+def _tg_answer_pre_checkout(query_id: str, ok: bool = True, error_message: str = "") -> None:
+    if not TELEGRAM_TOKEN:
+        return
+    payload: dict[str, Any] = {"pre_checkout_query_id": query_id, "ok": ok}
+    if not ok and error_message:
+        payload["error_message"] = error_message
+    try:
+        requests.post(_tg_api("answerPreCheckoutQuery"), json=payload, timeout=5.0)
+    except requests.RequestException:
+        pass
+
+
+def _build_buy_kb() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": f"Оплатить / продлить ({SUBSCRIPTION_PRICE_STARS} ⭐)", "callback_data": "buy_sub"}]
+        ]
+    }
+
+
 def _build_reply_kb(commands: list[str]) -> dict[str, Any]:
     kb: list[list[dict[str, str]]] = []
     row: list[dict[str, str]] = []
@@ -289,6 +472,7 @@ def _build_reply_kb(commands: list[str]) -> dict[str, Any]:
     if row:
         kb.append(row)
     kb.append([{"text": "Список команд"}, {"text": "Статус ПК"}])
+    kb.append([{"text": "Подписка"}])
     return {"keyboard": kb, "resize_keyboard": True, "one_time_keyboard": False}
 
 
@@ -307,6 +491,12 @@ def _build_inline_kb(commands: list[str]) -> dict[str, Any]:
 
 
 def _handle_tg_update(update: dict[str, Any]) -> None:
+    # Подтверждение оплаты Telegram Stars
+    if "pre_checkout_query" in update:
+        pcq = update["pre_checkout_query"]
+        _tg_answer_pre_checkout(str(pcq.get("id", "")), ok=True)
+        return
+
     if "callback_query" in update:
         cb = update["callback_query"]
         cb_id = cb.get("id", "")
@@ -316,8 +506,19 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
             _tg_answer_cb(cb_id, "ПК не привязан. Отправьте /bind <HWID>")
             return
 
-        commands = json.loads(binding["commands_json"] or "[]")
         data = str(cb.get("data", ""))
+        if data == "buy_sub":
+            _tg_answer_cb(cb_id, "Выставляю счёт...")
+            _tg_send_invoice(chat_id, binding["hwid"])
+            return
+
+        sub_info = _get_subscription_info(binding["hwid"])
+        if not sub_info["active"]:
+            _tg_answer_cb(cb_id, "Подписка не активна")
+            _tg_send(chat_id, sub_info["message"], _build_buy_kb())
+            return
+
+        commands = json.loads(binding["commands_json"] or "[]")
         if data == "refresh":
             _tg_answer_cb(cb_id, "Список обновлён")
             _tg_send(chat_id, "Команды Pulse:", _build_inline_kb(commands))
@@ -341,24 +542,68 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
     if not msg:
         return
     chat_id = str((msg.get("chat") or {}).get("id", ""))
+    if not chat_id:
+        return
+
+    # Успешная оплата Telegram Stars
+    if msg.get("successful_payment"):
+        sp = msg["successful_payment"]
+        payload = str(sp.get("invoice_payload", ""))
+        parts = payload.split(":")
+        if len(parts) >= 3 and parts[0] == "sub":
+            target_hwid = parts[1]
+            try:
+                days = int(parts[2])
+            except ValueError:
+                days = SUBSCRIPTION_DAYS
+            info = _extend_subscription(target_hwid, chat_id, days=days)
+            _tg_send(
+                chat_id,
+                f"Оплата получена. {info['message']}.\nТеперь Pulse на вашем ПК активен.",
+                _build_reply_kb(json.loads((_get_hwid_by_chat(chat_id) or {"commands_json": "[]"})["commands_json"] or "[]")),
+            )
+        return
+
     text = str(msg.get("text", "")).strip()
-    if not chat_id or not text:
+    if not text:
         return
 
     lower = text.lower()
+
+    # Админ-команда ручной выдачи: /grant <HWID> <days>
+    if lower.startswith("/grant ") and ADMIN_CHAT_ID and chat_id == ADMIN_CHAT_ID:
+        parts = text.split()
+        if len(parts) >= 3:
+            target_hwid = parts[1].strip()
+            try:
+                days = int(parts[2])
+            except ValueError:
+                _tg_send(chat_id, "Формат: /grant <HWID> <дней>")
+                return
+            info = _extend_subscription(target_hwid, "", days=days)
+            _tg_send(chat_id, f"Выдано для {target_hwid}: {info['message']}")
+        else:
+            _tg_send(chat_id, "Формат: /grant <HWID> <дней>")
+        return
+
     if lower.startswith("/bind "):
         target_hwid = text.split(" ", 1)[1].strip()
         if not target_hwid:
             _tg_send(chat_id, "Укажите HWID: /bind ВАШ_HWID")
             return
-        if not _is_hwid_allowed(target_hwid):
-            _tg_send(chat_id, "Этот HWID не активирован.")
-            return
         _upsert_binding(target_hwid, chat_id=chat_id)
-        _tg_send(
-            chat_id,
-            f"ПК ({target_hwid}) привязан. Запустите Pulse на ПК для синхронизации кнопок.\nВаш Chat ID: {chat_id}",
-        )
+        sub_info = _get_subscription_info(target_hwid)
+        if sub_info["active"]:
+            _tg_send(
+                chat_id,
+                f"ПК ({target_hwid}) привязан.\n{sub_info['message']}\nВаш Chat ID: {chat_id}",
+            )
+        else:
+            _tg_send(
+                chat_id,
+                f"ПК ({target_hwid}) привязан.\n{sub_info['message']}\nВаш Chat ID: {chat_id}",
+                _build_buy_kb(),
+            )
         return
 
     binding = _get_hwid_by_chat(chat_id)
@@ -366,18 +611,29 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
         _tg_send(
             chat_id,
             f"Ваш ПК ещё не привязан.\n"
-            f"Укажите Chat ID `{chat_id}` в настройках Pulse на ПК\n"
-            f"или отправьте: /bind ВАШ_HWID",
+            f"Отправьте: /bind ВАШ_HWID (скопируйте его в Pulse → Настройки).\n"
+            f"Ваш Chat ID: {chat_id}",
         )
         return
 
+    sub_info = _get_subscription_info(binding["hwid"])
     commands = json.loads(binding["commands_json"] or "[]")
+
+    if lower in ("/buy", "/pay", "/sub", "подписка"):
+        _tg_send(chat_id, sub_info["message"], _build_buy_kb())
+        if not sub_info["lifetime"]:
+            _tg_send_invoice(chat_id, binding["hwid"])
+        return
+
+    if not sub_info["active"]:
+        _tg_send(chat_id, sub_info["message"], _build_buy_kb())
+        return
 
     if lower in ("/start", "/help", "/list", "список команд"):
         if not commands:
-            _tg_send(chat_id, "Команды пока не синхронизированы. Запустите Pulse на ПК.", _build_reply_kb([]))
+            _tg_send(chat_id, f"{sub_info['message']}\nКоманды пока не синхронизированы. Запустите Pulse на ПК.", _build_reply_kb([]))
         else:
-            _tg_send(chat_id, "Меню Pulse обновлено:", _build_reply_kb(commands))
+            _tg_send(chat_id, f"Меню Pulse ({sub_info['message']}):", _build_reply_kb(commands))
             _tg_send(chat_id, "Быстрый запуск:", _build_inline_kb(commands))
         return
 
@@ -386,7 +642,7 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
         online = "онлайн" if age < 15 else f"не в сети ({int(age)} с назад)"
         _tg_send(
             chat_id,
-            f"ПК: {online}\nHWID: {binding['hwid']}\nКоманд: {len(commands)}",
+            f"ПК: {online}\nHWID: {binding['hwid']}\n{sub_info['message']}\nКоманд: {len(commands)}",
             _build_reply_kb(commands),
         )
         return

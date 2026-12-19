@@ -1,10 +1,10 @@
-"""Клиент облачного реле (Render): синхронизация команд и опрос очереди из Telegram-бота."""
+"""Клиент облачного реле (Render): синхронизация команд, опрос очереди и контроль подписки."""
 
 from __future__ import annotations
 
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 import requests
 
@@ -20,15 +20,19 @@ class CloudRelayClient:
         store: DataStore,
         executor: CommandExecutor,
         log_fn: Callable[[str, str], None] | None = None,
+        on_subscription_changed: Callable[[dict[str, Any]], None] | None = None,
         interval: float = 2.5,
     ) -> None:
         self.store = store
         self.executor = executor
         self.log_fn = log_fn
+        self.on_subscription_changed = on_subscription_changed
         self.interval = interval
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_synced_hash: str = ""
+        self._last_sub_check: float = 0.0
+        self.subscription_info: dict[str, Any] | None = None
 
     def _log(self, msg: str, level: str = "info") -> None:
         if self.log_fn:
@@ -38,8 +42,35 @@ class CloudRelayClient:
                 pass
 
     def _get_base_url(self) -> str:
-        url = str(self.store.get_settings().get("render_url", "")).strip().rstrip("/")
-        return url
+        return str(self.store.get_settings().get("render_url", "")).strip().rstrip("/")
+
+    def _emit_subscription(self, info: dict[str, Any]) -> None:
+        self.subscription_info = info
+        if self.on_subscription_changed:
+            try:
+                self.on_subscription_changed(info)
+            except Exception:
+                pass
+
+    def check_subscription(self) -> dict[str, Any] | None:
+        """Запрашивает статус подписки по HWID с сервера Render."""
+        base_url = self._get_base_url()
+        hwid = hwid_mod.get_hwid()
+        if not base_url or not hwid:
+            return None
+        try:
+            resp = requests.get(
+                f"{base_url}/api/subscription",
+                params={"hwid": hwid},
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                info = resp.json()
+                self._emit_subscription(info)
+                return info
+        except requests.RequestException:
+            pass
+        return None
 
     def sync_commands(self, force: bool = False) -> bool:
         base_url = self._get_base_url()
@@ -64,7 +95,14 @@ class CloudRelayClient:
             )
             if resp.status_code == 200:
                 self._last_synced_hash = sig
+                data = resp.json()
+                if isinstance(data.get("subscription"), dict):
+                    self._emit_subscription(data["subscription"])
                 return True
+            if resp.status_code == 403:
+                data = resp.json() if resp.content else {}
+                if isinstance(data.get("subscription"), dict):
+                    self._emit_subscription(data["subscription"])
         except requests.RequestException:
             pass
         return False
@@ -76,6 +114,7 @@ class CloudRelayClient:
             return True
 
         self._stop_event.clear()
+        self._last_sub_check = 0.0
         self._thread = threading.Thread(target=self._loop, name="PulseCloudRelay", daemon=True)
         self._thread.start()
         self._log("Подключён облачный бот (Render)", "info")
@@ -99,6 +138,16 @@ class CloudRelayClient:
             if not base_url or not hwid:
                 break
 
+            now = time.monotonic()
+            if now - self._last_sub_check >= 60.0:
+                self._last_sub_check = now
+                self.check_subscription()
+
+            # Если сервер явно ответил, что подписка не активна — не опрашиваем команды
+            if self.subscription_info is not None and not self.subscription_info.get("active", True):
+                self._stop_event.wait(10.0)
+                continue
+
             self.sync_commands(force=False)
             try:
                 resp = requests.get(
@@ -107,9 +156,15 @@ class CloudRelayClient:
                     timeout=8.0,
                 )
                 if resp.status_code == 200:
-                    tasks = resp.json().get("tasks", [])
-                    for task in tasks:
+                    data = resp.json()
+                    if isinstance(data.get("subscription"), dict):
+                        self._emit_subscription(data["subscription"])
+                    for task in data.get("tasks", []):
                         self._process_task(base_url, task)
+                elif resp.status_code == 403:
+                    data = resp.json() if resp.content else {}
+                    if isinstance(data.get("subscription"), dict):
+                        self._emit_subscription(data["subscription"])
             except requests.RequestException:
                 pass
             except Exception as exc:
