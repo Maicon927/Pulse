@@ -13,6 +13,47 @@ from core import CommandExecutor, DataStore, send_render_notification, send_tele
 import hwid as hwid_mod
 
 
+def _format_webhook_message(name: str, payload: Any) -> str:
+    """Форматирует входящий вебхук в аккуратное сообщение для Telegram."""
+    header = f"Pulse • {name}\n──────────────────"
+    if not isinstance(payload, dict):
+        return f"{header}\n{payload}"
+
+    lines: list[str] = []
+    if payload.get("game"):
+        lines.append(f"Игра: {payload['game']}")
+    if payload.get("player"):
+        lines.append(f"Игрок: {payload['player']}")
+
+    if "rebirths_gained" in payload:
+        gained = payload.get("rebirths_gained", 0)
+        try:
+            gained_int = int(gained)
+            sign = "+" if gained_int >= 0 else ""
+            lines.append(f"Перерождений за сессию: {sign}{gained_int}")
+        except (TypeError, ValueError):
+            lines.append(f"Перерождений за сессию: {gained}")
+
+    if "rebirths_start" in payload and "rebirths_end" in payload:
+        lines.append(f"Было / Стало: {payload['rebirths_start']} → {payload['rebirths_end']}")
+    elif "rebirths_total" in payload:
+        lines.append(f"Всего перерождений: {payload['rebirths_total']}")
+
+    if payload.get("reason"):
+        reason_map = {"unload": "выгрузка хаба", "leave": "выход из игры"}
+        raw_reason = str(payload["reason"])
+        lines.append(f"Событие: {reason_map.get(raw_reason.lower(), raw_reason)}")
+
+    if not lines:
+        if payload.get("message"):
+            lines.append(str(payload["message"]))
+        else:
+            for k, v in payload.items():
+                lines.append(f"{k}: {v}")
+
+    return f"{header}\n" + "\n".join(lines)
+
+
 class PulseServer:
     """Обёртка над Flask для фонового запуска и корректной остановки."""
 
@@ -117,10 +158,7 @@ class PulseServer:
             token = settings.get("telegram_token", "")
             chat_id = settings.get("telegram_chat_id", "")
             render_url = settings.get("render_url", "")
-            if isinstance(payload, dict) and payload.get("message"):
-                tg_text = f"[{name}] {payload['message']}"
-            else:
-                tg_text = f"[Pulse Webhook: {name}]\n{payload}"
+            tg_text = _format_webhook_message(name, payload)
 
             if token and chat_id:
                 threading.Thread(
