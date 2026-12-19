@@ -222,6 +222,36 @@ def report_result():
     return jsonify({"ok": True}), 200
 
 
+@app.route("/api/notify", methods=["POST"])
+def notify():
+    data = request.get_json(silent=True) or {}
+    hwid = str(data.get("hwid", "")).strip()
+    chat_id = str(data.get("chat_id", "")).strip()
+    text = str(data.get("text", "")).strip()
+
+    if not text:
+        return jsonify({"ok": False, "error": "Поле 'text' обязательно"}), 400
+    if hwid and not _is_hwid_allowed(hwid):
+        return jsonify({"ok": False, "error": "HWID не авторизован"}), 403
+
+    if not chat_id and hwid:
+        with _db_lock:
+            conn = _get_conn()
+            try:
+                row = conn.execute("SELECT chat_id FROM bindings WHERE hwid = ?", (hwid,)).fetchone()
+                if row and row["chat_id"]:
+                    chat_id = str(row["chat_id"]).strip()
+            finally:
+                conn.close()
+
+    if not chat_id:
+        return jsonify({"ok": False, "error": "Chat ID не найден. Выполните /bind <HWID> в боте."}), 404
+
+    if TELEGRAM_TOKEN:
+        _tg_send(chat_id, text)
+    return jsonify({"ok": True}), 200
+
+
 # --- Telegram Bot (24/7 на Render) ---
 def _tg_api(method: str) -> str:
     return f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}"

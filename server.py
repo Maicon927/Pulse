@@ -9,7 +9,7 @@ from typing import Any, Callable
 from flask import Flask, jsonify, request
 from werkzeug.serving import make_server
 
-from core import CommandExecutor, DataStore, send_telegram_message
+from core import CommandExecutor, DataStore, send_render_notification, send_telegram_message
 import hwid as hwid_mod
 
 
@@ -116,13 +116,26 @@ class PulseServer:
             settings = self.store.get_settings()
             token = settings.get("telegram_token", "")
             chat_id = settings.get("telegram_chat_id", "")
-            if token and chat_id:
+            render_url = settings.get("render_url", "")
+            if isinstance(payload, dict) and payload.get("message"):
+                tg_text = f"[{name}] {payload['message']}"
+            else:
                 tg_text = f"[Pulse Webhook: {name}]\n{payload}"
+
+            if token and chat_id:
                 threading.Thread(
                     target=send_telegram_message,
                     args=(token, chat_id, tg_text),
                     daemon=True,
                 ).start()
+            elif render_url:
+                local_hwid = hwid_mod.get_hwid()
+
+                def _notify_via_render() -> None:
+                    ok_n, msg_n = send_render_notification(render_url, local_hwid, chat_id, tg_text)
+                    self.executor.log(msg_n, "success" if ok_n else "error")
+
+                threading.Thread(target=_notify_via_render, daemon=True).start()
 
             cmd_result = None
             if cmd_to_run:

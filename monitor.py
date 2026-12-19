@@ -19,8 +19,10 @@ from core import (
     close_process_by_target,
     launch_target,
     minimize_window_by_target,
+    send_render_notification,
     send_telegram_message,
 )
+import hwid as hwid_mod
 import net
 
 TRIGGER_TREE: dict[str, list[str]] = {
@@ -200,10 +202,18 @@ class TriggerMonitor:
         settings = self.store.get_settings()
         token = settings.get("telegram_token", "")
         chat_id = settings.get("telegram_chat_id", "")
+        render_url = settings.get("render_url", "")
+        tg_text = f"[Pulse] {title}: {message}"
         if token and chat_id:
             threading.Thread(
                 target=send_telegram_message,
-                args=(token, chat_id, f"[Pulse] {title}: {message}"),
+                args=(token, chat_id, tg_text),
+                daemon=True,
+            ).start()
+        elif render_url:
+            threading.Thread(
+                target=send_render_notification,
+                args=(render_url, hwid_mod.get_hwid(), chat_id, tg_text),
                 daemon=True,
             ).start()
 

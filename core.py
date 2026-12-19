@@ -235,6 +235,28 @@ def send_telegram_message(token: str, chat_id: str, text: str) -> tuple[bool, st
         return False, f"Ошибка отправки в Telegram: {exc}"
 
 
+def send_render_notification(render_url: str, hwid: str, chat_id: str, text: str) -> tuple[bool, str]:
+    """Отправляет уведомление в Telegram через облачный сервер Render (/api/notify)."""
+    base = (render_url or "").strip().rstrip("/")
+    if not base:
+        return False, "URL Render не задан"
+    try:
+        resp = requests.post(
+            f"{base}/api/notify",
+            json={"hwid": hwid, "chat_id": str(chat_id or "").strip(), "text": text},
+            timeout=10.0,
+        )
+        if resp.status_code == 200:
+            return True, "Уведомление отправлено в Telegram (Render)"
+        try:
+            err = resp.json().get("error", f"HTTP {resp.status_code}")
+        except ValueError:
+            err = f"HTTP {resp.status_code}"
+        return False, f"Ошибка уведомления Render: {err}"
+    except requests.RequestException as exc:
+        return False, f"Ошибка связи с Render: {exc}"
+
+
 def launch_target(path_or_url: str) -> tuple[bool, str]:
     """Универсальный запуск файла, программы, URL или команды."""
     target = (path_or_url or "").strip()
