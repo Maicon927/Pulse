@@ -18,12 +18,13 @@ from typing import Any, Callable
 import psutil
 import requests
 
-if getattr(sys, "frozen", False):
-    BASE_DIR = os.path.dirname(sys.executable)
+if sys.argv[0].lower().endswith(".exe"):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
+os.makedirs(DATA_DIR, exist_ok=True)
 
 
 DEFAULT_SETTINGS: dict[str, Any] = {
