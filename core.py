@@ -24,7 +24,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "theme": "dark",
     "telegram_token": "",
     "telegram_chat_id": "",
-    "render_url": "",
+    "render_url": "https://pulse-39fg.onrender.com",
     "hwid_check_url": "",
     "server_port": 5000,
 }
