@@ -620,25 +620,44 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
             _tg_send(chat_id, f"Команда /grant доступна только администратору (ваш Chat ID: {chat_id}).")
             return
         cleaned = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text).replace("\u00a0", " ")
-        tokens = cleaned.split()
         # Убираем /grant или /grant@BotName
-        args = tokens[1:] if tokens else []
+        body = re.sub(r"^/grant(?:@\w+)?\s*", "", cleaned, flags=re.IGNORECASE).strip()
+        # Ищем полный UUID даже если после дефиса случайно попал пробел или перенос строки
+        uuid_match = re.search(
+            r"([0-9a-fA-F]{8})\s*-\s*([0-9a-fA-F]{4})\s*-\s*([0-9a-fA-F]{4})\s*-\s*([0-9a-fA-F]{4})\s*-\s*([0-9a-fA-F]{12})",
+            body,
+        )
         target_hwid = ""
         days: int | None = None
-        for tok in args:
-            if days is None and re.fullmatch(r"\d+(?:[dд]|дн|дней|день|дня)?", tok, re.IGNORECASE):
-                m_num = re.match(r"(\d+)", tok)
-                if m_num:
-                    days = int(m_num.group(1))
-                    continue
-            if not target_hwid:
-                target_hwid = tok.strip("<>\"'`,;")
+        if uuid_match:
+            target_hwid = "-".join(uuid_match.groups()).lower()
+            rest = (body[:uuid_match.start()] + " " + body[uuid_match.end():]).strip()
+            m_days = re.search(r"\b(\d+)\s*(?:[dд]|дн|дней|день|дня)?\b", rest, re.IGNORECASE)
+            if m_days:
+                days = int(m_days.group(1))
+        else:
+            tokens = body.split()
+            for tok in tokens:
+                if days is None and re.fullmatch(r"\d+(?:[dд]|дн|дней|день|дня)?", tok, re.IGNORECASE):
+                    m_num = re.match(r"(\d+)", tok)
+                    if m_num:
+                        days = int(m_num.group(1))
+                        continue
+                if not target_hwid:
+                    target_hwid = tok.strip("<>\"'`,;")
 
         if not target_hwid or days is None or days <= 0:
             _tg_send(
                 chat_id,
                 f"Формат: /grant <HWID> <дней>\n"
                 f"Пример: /grant c755eb14-5fc7-4522-8011-b3044de90e2b 30\n"
+                f"Получено: {cleaned!r}",
+            )
+            return
+        if target_hwid.endswith("-") or (len(target_hwid) < 36 and re.fullmatch(r"[0-9a-fA-F-]+", target_hwid)):
+            _tg_send(
+                chat_id,
+                f"Похоже, HWID обрезан: {target_hwid!r}\n"
                 f"Получено: {cleaned!r}",
             )
             return
