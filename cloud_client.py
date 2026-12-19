@@ -8,6 +8,12 @@ from typing import Any, Callable
 
 import requests
 
+try:
+    import certifi
+    _SSL_VERIFY: str | bool = certifi.where()
+except Exception:
+    _SSL_VERIFY = True
+
 from core import CommandExecutor, DataStore, capture_screenshot_jpeg, get_system_telemetry
 import hwid as hwid_mod
 
@@ -33,6 +39,7 @@ class CloudRelayClient:
         self._last_synced_hash: str = ""
         self._last_sub_check: float = 0.0
         self._last_telemetry_sent: float = 0.0
+        self._last_net_error: str = ""
         self.subscription_info: dict[str, Any] | None = None
 
     def _log(self, msg: str, level: str = "info") -> None:
@@ -42,6 +49,12 @@ class CloudRelayClient:
             except Exception:
                 pass
 
+    def _log_net_error(self, context: str, exc: Exception) -> None:
+        err_text = f"{context}: {exc}"
+        if err_text != self._last_net_error:
+            self._last_net_error = err_text
+            self._log(err_text, "error")
+
     def _get_base_url(self) -> str:
         return str(self.store.get_settings().get("render_url", "")).strip().rstrip("/")
 
@@ -50,27 +63,31 @@ class CloudRelayClient:
         if self.on_subscription_changed:
             try:
                 self.on_subscription_changed(info)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._log(f"Ошибка обновления UI подписки: {exc}", "error")
 
     def check_subscription(self) -> dict[str, Any] | None:
         """Запрашивает статус подписки по HWID с сервера Render."""
         base_url = self._get_base_url()
         hwid = hwid_mod.get_hwid()
         if not base_url or not hwid:
+            self._log(f"Не задан URL или HWID (URL={bool(base_url)}, HWID={bool(hwid)})", "warning")
             return None
         try:
             resp = requests.get(
                 f"{base_url}/api/subscription",
                 params={"hwid": hwid},
                 timeout=10.0,
+                verify=_SSL_VERIFY,
             )
             if resp.status_code == 200:
+                self._last_net_error = ""
                 info = resp.json()
                 self._emit_subscription(info)
                 return info
-        except requests.RequestException:
-            pass
+            self._log(f"Ошибка проверки подписки: HTTP {resp.status_code}", "warning")
+        except Exception as exc:
+            self._log_net_error("Ошибка сети (подписка)", exc)
         return None
 
     def sync_commands(self, force: bool = False) -> bool:
@@ -93,8 +110,10 @@ class CloudRelayClient:
                 f"{base_url}/api/sync_commands",
                 json={"hwid": hwid, "chat_id": chat_id, "commands": commands},
                 timeout=8.0,
+                verify=_SSL_VERIFY,
             )
             if resp.status_code == 200:
+                self._last_net_error = ""
                 self._last_synced_hash = sig
                 data = resp.json()
                 if isinstance(data.get("subscription"), dict):
@@ -104,12 +123,14 @@ class CloudRelayClient:
                 data = resp.json() if resp.content else {}
                 if isinstance(data.get("subscription"), dict):
                     self._emit_subscription(data["subscription"])
-        except requests.RequestException:
-            pass
+            else:
+                self._log(f"Ошибка синхронизации команд: HTTP {resp.status_code}", "warning")
+        except Exception as exc:
+            self._log_net_error("Ошибка сети (синхронизация)", exc)
         return False
-
     def start(self) -> bool:
         if not self._get_base_url():
+            self._log("Не указан URL сервера Render в настройках", "warning")
             return False
         if self._thread and self._thread.is_alive():
             return True
@@ -117,9 +138,10 @@ class CloudRelayClient:
         self._stop_event.clear()
         self._last_sub_check = 0.0
         self._last_telemetry_sent = 0.0
+        self._last_net_error = ""
         self._thread = threading.Thread(target=self._loop, name="PulseCloudRelay", daemon=True)
         self._thread.start()
-        self._log("Подключён облачный бот (Render)", "info")
+        self._log("Запущен клиент облачного бота (Render)", "info")
         return True
 
     def stop(self) -> None:
@@ -134,34 +156,38 @@ class CloudRelayClient:
         self.start()
 
     def _loop(self) -> None:
-        hwid = hwid_mod.get_hwid()
         while not self._stop_event.is_set():
-            base_url = self._get_base_url()
-            if not base_url or not hwid:
-                break
-
-            now = time.monotonic()
-            if now - self._last_sub_check >= 60.0:
-                self._last_sub_check = now
-                self.check_subscription()
-
-            # Если сервер явно ответил, что подписка не активна — не опрашиваем команды
-            if self.subscription_info is not None and not self.subscription_info.get("active", True):
-                self._stop_event.wait(10.0)
-                continue
-
-            if now - self._last_telemetry_sent >= 30.0:
-                self._last_telemetry_sent = now
-                self._send_telemetry(base_url, hwid)
-
-            self.sync_commands(force=False)
             try:
+                base_url = self._get_base_url()
+                hwid = hwid_mod.get_hwid()
+                if not base_url or not hwid:
+                    self._log(f"Ожидание настроек (URL={bool(base_url)}, HWID={bool(hwid)})", "warning")
+                    self._stop_event.wait(5.0)
+                    continue
+
+                now = time.monotonic()
+                if now - self._last_sub_check >= 60.0:
+                    self._last_sub_check = now
+                    self.check_subscription()
+
+                # Если сервер явно ответил, что подписка не активна — не опрашиваем команды
+                if self.subscription_info is not None and not self.subscription_info.get("active", True):
+                    self._stop_event.wait(10.0)
+                    continue
+
+                if now - self._last_telemetry_sent >= 30.0:
+                    self._last_telemetry_sent = now
+                    self._send_telemetry(base_url, hwid)
+
+                self.sync_commands(force=False)
                 resp = requests.get(
                     f"{base_url}/api/poll",
                     params={"hwid": hwid},
                     timeout=8.0,
+                    verify=_SSL_VERIFY,
                 )
                 if resp.status_code == 200:
+                    self._last_net_error = ""
                     data = resp.json()
                     if isinstance(data.get("subscription"), dict):
                         self._emit_subscription(data["subscription"])
@@ -171,10 +197,10 @@ class CloudRelayClient:
                     data = resp.json() if resp.content else {}
                     if isinstance(data.get("subscription"), dict):
                         self._emit_subscription(data["subscription"])
-            except requests.RequestException:
-                pass
+                else:
+                    self._log(f"Сервер Render вернул код {resp.status_code} при опросе", "warning")
             except Exception as exc:
-                self._log(f"Ошибка опроса Render: {exc}", "error")
+                self._log_net_error("Ошибка опроса Render", exc)
 
             self._stop_event.wait(self.interval)
 
@@ -182,9 +208,14 @@ class CloudRelayClient:
         try:
             payload = get_system_telemetry()
             payload["hwid"] = hwid
-            requests.post(f"{base_url}/api/telemetry", json=payload, timeout=6.0)
-        except requests.RequestException:
-            pass
+            requests.post(
+                f"{base_url}/api/telemetry",
+                json=payload,
+                timeout=6.0,
+                verify=_SSL_VERIFY,
+            )
+        except Exception as exc:
+            self._log_net_error("Ошибка отправки телеметрии", exc)
 
     def _process_task(self, base_url: str, task: dict) -> None:
         cmd_name = str(task.get("command", "")).strip()
@@ -211,6 +242,7 @@ class CloudRelayClient:
                         },
                         files={"photo": ("screen.jpg", bytes(data_or_err), "image/jpeg")},
                         timeout=20.0,
+                        verify=_SSL_VERIFY,
                     )
                     ok = resp.status_code == 200
                     msg = "Скриншот отправлен в Telegram" if ok else f"Ошибка отправки скриншота (HTTP {resp.status_code})"
@@ -220,14 +252,16 @@ class CloudRelayClient:
                             f"{base_url}/api/result",
                             json={"id": task.get("id"), "chat_id": task.get("chat_id", ""), "ok": False, "message": msg},
                             timeout=8.0,
+                            verify=_SSL_VERIFY,
                         )
                     else:
                         requests.post(
                             f"{base_url}/api/result",
                             json={"id": task.get("id"), "chat_id": "", "ok": True, "message": ""},
                             timeout=8.0,
+                            verify=_SSL_VERIFY,
                         )
-                except requests.RequestException as exc:
+                except Exception as exc:
                     self._log(f"Ошибка отправки скриншота: {exc}", "error")
             else:
                 err_msg = str(data_or_err)
@@ -237,9 +271,10 @@ class CloudRelayClient:
                         f"{base_url}/api/result",
                         json={"id": task.get("id"), "chat_id": task.get("chat_id", ""), "ok": False, "message": err_msg},
                         timeout=8.0,
+                        verify=_SSL_VERIFY,
                     )
-                except requests.RequestException:
-                    pass
+                except Exception as exc:
+                    self._log(f"Ошибка отправки статуса скриншота: {exc}", "error")
             return
 
         self._log(f"Команда из облачного бота: {cmd_name}", "info")
@@ -254,6 +289,7 @@ class CloudRelayClient:
                     "message": message,
                 },
                 timeout=8.0,
+                verify=_SSL_VERIFY,
             )
-        except requests.RequestException:
-            pass
+        except Exception as exc:
+            self._log(f"Ошибка отправки результата команды: {exc}", "error")
