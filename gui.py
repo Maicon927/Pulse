@@ -20,6 +20,7 @@ from core import (
 import hwid as hwid_mod
 from monitor import TRIGGER_TREE, TriggerMonitor
 from server import PulseServer
+from telegram_bot import PulseTelegramBot
 
 THEMES: dict[str, dict[str, str]] = {
     "dark": {
@@ -430,10 +431,12 @@ class SettingsDialog(tk.Toplevel):
         store: DataStore,
         theme: dict[str, str],
         log_fn: Callable[[str, str], None],
+        on_saved: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.store = store
         self.log_fn = log_fn
+        self.on_saved = on_saved
         self.title("Настройки Pulse")
         self.minsize(460, 270)
         self.transient(parent)
@@ -490,6 +493,8 @@ class SettingsDialog(tk.Toplevel):
         settings["hwid_check_url"] = self.var_hwid_url.get().strip()
         self.store.save_settings(settings)
         self.log_fn("Настройки сохранены", "info")
+        if self.on_saved:
+            self.on_saved()
         self.destroy()
 
 
@@ -946,6 +951,7 @@ class PulseApp:
             port=int(self.settings.get("server_port", 5000)),
             on_webhooks_changed=lambda: self.root.after(0, self.refresh_webhooks),
         )
+        self.tg_bot = PulseTelegramBot(self.store, log_fn=self.log)
 
         self._build_ui()
         self.apply_theme(self.current_theme_name, save=False)
@@ -958,6 +964,7 @@ class PulseApp:
         self.log(msg_srv, "success" if ok_srv else "error")
         self.monitor.start()
         self.log("Мониторинг триггеров запущен", "info")
+        self.tg_bot.start()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -1162,7 +1169,13 @@ class PulseApp:
         self._update_autostart_button()
 
     def _open_settings(self) -> None:
-        SettingsDialog(self.root, self.store, THEMES[self.current_theme_name], self.log)
+        SettingsDialog(
+            self.root,
+            self.store,
+            THEMES[self.current_theme_name],
+            self.log,
+            on_saved=self.tg_bot.restart,
+        )
 
     # --- Приложения ---
     def refresh_apps(self) -> None:
@@ -1339,6 +1352,7 @@ class PulseApp:
         threading.Thread(target=_run, daemon=True).start()
 
     def _on_close(self) -> None:
+        self.tg_bot.stop()
         self.monitor.stop()
         self.server.stop()
         self.root.destroy()
