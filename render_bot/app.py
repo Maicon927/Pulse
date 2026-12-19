@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -571,20 +572,21 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
     lower = text.lower()
 
     # Админ-команда ручной выдачи: /grant <HWID> <days>
-    if lower.startswith("/grant ") and ADMIN_CHAT_ID and chat_id == ADMIN_CHAT_ID:
-        parts = text.split()
-        if len(parts) >= 3:
-            target_hwid = parts[1].strip()
-            raw_days = parts[2].strip().lower().rstrip("dд")
-            try:
-                days = int(raw_days)
-            except ValueError:
-                _tg_send(chat_id, "Формат: /grant <HWID> <дней> (например: /grant <HWID> 30)")
-                return
-            info = _extend_subscription(target_hwid, "", days=days)
-            _tg_send(chat_id, f"Выдано для {target_hwid}: {info['message']}")
-        else:
-            _tg_send(chat_id, "Формат: /grant <HWID> <дней> (например: /grant <HWID> 30)")
+    if lower.startswith("/grant"):
+        if not ADMIN_CHAT_ID or chat_id != ADMIN_CHAT_ID:
+            _tg_send(chat_id, f"Команда /grant доступна только администратору (ваш Chat ID: {chat_id}).")
+            return
+        match = re.match(r"^/grant(?:@\w+)?\s+(\S+)\s+(\d+)\s*[dд]?\s*$", text, re.IGNORECASE)
+        if not match:
+            _tg_send(
+                chat_id,
+                "Формат: /grant <HWID> <дней>\nПример: /grant c755eb14-5fc7-4522-8011-b3044de90e2b 30",
+            )
+            return
+        target_hwid = match.group(1).strip()
+        days = int(match.group(2))
+        info = _extend_subscription(target_hwid, "", days=days)
+        _tg_send(chat_id, f"Выдано для {target_hwid}: {info['message']}")
         return
 
     if lower.startswith("/bind "):
