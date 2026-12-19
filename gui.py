@@ -5,9 +5,20 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import os
+import threading
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 from typing import Any, Callable
+
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+    HAS_TRAY = True
+except ImportError:
+    pystray = None  # type: ignore[assignment]
+    Image = None  # type: ignore[assignment]
+    ImageDraw = None  # type: ignore[assignment]
+    HAS_TRAY = False
 
 import autostart
 from core import (
@@ -281,6 +292,19 @@ class RoundedCard(tk.Canvas):
     def apply_theme(self, theme: dict[str, str]) -> None:
         self._theme = theme
         self._draw()
+
+
+def _create_tray_pil_image(accent_color: str = "#4EC9B0", bg_color: str = "#1E1E1E"):
+    """Создаёт 64x64 PIL-иконку со скруглённым фоном и линией пульса для системного трея."""
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([2, 2, 62, 62], radius=14, fill=bg_color, outline="#3C3C3C", width=2)
+    points = [
+        (8, 32), (18, 32), (24, 18), (30, 48),
+        (38, 12), (44, 40), (50, 32), (56, 32),
+    ]
+    draw.line(points, fill=accent_color, width=5, joint="curve")
+    return img
 
 
 def _create_pulse_icon(accent_color: str = "#4EC9B0", bg_color: str = "#1E1E1E") -> tk.PhotoImage:
@@ -1230,7 +1254,11 @@ class PulseApp:
         self.tg_bot.start()
         self.cloud_client.start()
 
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._tray_icon: Any = None
+        self._tray_hint_shown = False
+        self._start_tray()
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_window_close_request)
 
     def _build_ui(self) -> None:
         # Верхняя скруглённая панель-шапка
@@ -1409,6 +1437,12 @@ class PulseApp:
 
         self._icon = _create_pulse_icon(t["accent"], t["bg"])
         self.root.iconphoto(True, self._icon)
+
+        if getattr(self, "_tray_icon", None) is not None and HAS_TRAY:
+            try:
+                self._tray_icon.icon = _create_tray_pil_image(t["accent"], t["bg"])
+            except Exception:
+                pass
 
         if save:
             settings = self.store.get_settings()
@@ -1646,7 +1680,55 @@ class PulseApp:
 
         threading.Thread(target=_run, daemon=True).start()
 
+    def _start_tray(self) -> None:
+        if not HAS_TRAY:
+            return
+        t = THEMES[self.current_theme_name]
+        icon_img = _create_tray_pil_image(t["accent"], t["bg"])
+        menu = pystray.Menu(
+            pystray.MenuItem("Открыть Pulse", self._show_from_tray, default=True),
+            pystray.MenuItem("Выход", self._quit_from_tray),
+        )
+        self._tray_icon = pystray.Icon("Pulse", icon_img, "Pulse — PC Command Center", menu)
+        threading.Thread(target=self._tray_icon.run, name="PulseTray", daemon=True).start()
+
+    def _on_window_close_request(self) -> None:
+        if HAS_TRAY and self._tray_icon is not None:
+            self.root.withdraw()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                try:
+                    self._tray_icon.notify("Pulse продолжает работать в фоне.", "Pulse")
+                except Exception:
+                    pass
+            self.log("Окно скрыто в трей", "info")
+        else:
+            self._on_close()
+
+    def _show_from_tray(self, _icon: Any = None, _item: Any = None) -> None:
+        def _restore() -> None:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+
+        try:
+            self.root.after(0, _restore)
+        except tk.TclError:
+            pass
+
+    def _quit_from_tray(self, _icon: Any = None, _item: Any = None) -> None:
+        try:
+            self.root.after(0, self._on_close)
+        except tk.TclError:
+            pass
+
     def _on_close(self) -> None:
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+            self._tray_icon = None
         self.cloud_client.stop()
         self.tg_bot.stop()
         self.monitor.stop()
