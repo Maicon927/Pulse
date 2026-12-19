@@ -6,7 +6,7 @@ from datetime import datetime
 import json
 import os
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 from typing import Any, Callable
 
 import autostart
@@ -29,24 +29,32 @@ THEMES: dict[str, dict[str, str]] = {
         "panel": "#252526",
         "fg": "#D4D4D4",
         "accent": "#4EC9B0",
+        "accent_hover": "#62D5BD",
+        "accent_fg": "#111111",
         "error": "#F44747",
         "success": "#6A9955",
         "border": "#3C3C3C",
         "input_bg": "#2D2D2D",
         "select_bg": "#264F78",
         "muted": "#8E8E8E",
+        "hover": "#323234",
+        "row_alt": "#262628",
     },
     "light": {
         "bg": "#FFFFFF",
         "panel": "#F3F3F3",
         "fg": "#1E1E1E",
         "accent": "#007ACC",
+        "accent_hover": "#1A8AD4",
+        "accent_fg": "#FFFFFF",
         "error": "#D32F2F",
         "success": "#388E3C",
         "border": "#CCCCCC",
         "input_bg": "#FFFFFF",
         "select_bg": "#CCE8FF",
         "muted": "#666666",
+        "hover": "#E6E6E6",
+        "row_alt": "#F8F8F8",
     },
 }
 
@@ -62,6 +70,217 @@ FONT_UI = ("Segoe UI", 10)
 FONT_BOLD = ("Segoe UI", 10, "bold")
 FONT_TITLE = ("Segoe UI", 14, "bold")
 FONT_MONO = ("Consolas", 9)
+
+
+def _rounded_rect_points(x1: float, y1: float, x2: float, y2: float, r: float) -> list[float]:
+    """Возвращает координаты вершин скруглённого прямоугольника для Canvas.create_polygon."""
+    r = max(0.0, min(r, (x2 - x1) / 2.0, (y2 - y1) / 2.0))
+    return [
+        x1 + r, y1,
+        x1 + r, y1,
+        x2 - r, y1,
+        x2 - r, y1,
+        x2, y1,
+        x2, y1 + r,
+        x2, y1 + r,
+        x2, y2 - r,
+        x2, y2 - r,
+        x2, y2,
+        x2 - r, y2,
+        x2 - r, y2,
+        x1 + r, y2,
+        x1 + r, y2,
+        x1, y2,
+        x1, y2 - r,
+        x1, y2 - r,
+        x1, y1 + r,
+        x1, y1 + r,
+        x1, y1,
+    ]
+
+
+class RoundedButton(tk.Canvas):
+    """Современная скруглённая кнопка на Canvas с hover-эффектом и поддержкой тем."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        text: str,
+        command: Callable[[], Any],
+        accent: bool = False,
+        radius: int | None = None,
+        padx: int = 16,
+        pady: int = 7,
+        on_panel: bool = False,
+    ) -> None:
+        self._pulse_rounded_button = True
+        self._pulse_accent = accent
+        self._pulse_panel = on_panel
+        self._text = text
+        self._command = command
+        self._radius = radius if radius is not None else (9 if accent else 7)
+        self._padx = padx
+        self._pady = pady
+        self._font = tkfont.Font(family="Segoe UI", size=10, weight="bold" if accent else "normal")
+        self._theme = THEMES["dark"]
+        self._hovered = False
+        self._pressed = False
+
+        w, h = self._calc_size()
+        super().__init__(
+            parent,
+            width=w,
+            height=h,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Configure>", lambda _e: self._draw())
+        self._draw()
+
+    def _calc_size(self) -> tuple[int, int]:
+        tw = self._font.measure(self._text) if self._text else 24
+        th = self._font.metrics("linespace")
+        return max(44, tw + self._padx * 2), max(28, th + self._pady * 2)
+
+    def _draw(self) -> None:
+        t = self._theme
+        outer_bg = t["panel"] if self._pulse_panel else t["bg"]
+        super().configure(bg=outer_bg)
+        self.delete("all")
+
+        w = max(self.winfo_width(), int(self["width"]))
+        h = max(self.winfo_height(), int(self["height"]))
+
+        if self._pulse_accent:
+            fill = t["accent_hover"] if self._hovered else t["accent"]
+            outline = fill
+            fg = t["accent_fg"]
+        else:
+            fill = t["select_bg"] if self._pressed else (t["hover"] if self._hovered else t["panel"])
+            outline = t["accent"] if self._hovered else t["border"]
+            fg = t["fg"]
+
+        if self._pressed and self._pulse_accent:
+            fill = t["accent"]
+
+        pts = _rounded_rect_points(1, 1, w - 1, h - 1, self._radius)
+        self.create_polygon(pts, smooth=True, fill=fill, outline=outline, width=1)
+        y_offset = 1 if self._pressed else 0
+        self.create_text(w / 2, h / 2 + y_offset, text=self._text, fill=fg, font=self._font)
+
+    def apply_theme(self, theme: dict[str, str]) -> None:
+        self._theme = theme
+        self._draw()
+
+    def set_text(self, text: str) -> None:
+        self._text = text
+        w, h = self._calc_size()
+        super().configure(width=w, height=h)
+        self._draw()
+
+    def configure(self, cnf: Any = None, **kw: Any) -> Any:  # type: ignore[override]
+        if "text" in kw:
+            self.set_text(str(kw.pop("text")))
+        if "command" in kw:
+            self._command = kw.pop("command")
+        if cnf or kw:
+            return super().configure(cnf, **kw)
+        return None
+
+    config = configure
+
+    def _on_enter(self, _event: tk.Event) -> None:
+        self._hovered = True
+        self._draw()
+
+    def _on_leave(self, _event: tk.Event) -> None:
+        self._hovered = False
+        self._pressed = False
+        self._draw()
+
+    def _on_press(self, _event: tk.Event) -> None:
+        self._pressed = True
+        self._draw()
+
+    def _on_release(self, event: tk.Event) -> None:
+        was_pressed = self._pressed
+        self._pressed = False
+        self._draw()
+        if was_pressed and 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height():
+            if self._command:
+                self._command()
+
+
+class RoundedCard(tk.Canvas):
+    """Контейнер со скруглёнными углами и тонкой границей для панелей, таблиц и логов."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        radius: int = 10,
+        pad: int = 10,
+        fill_key: str = "panel",
+        outer_key: str = "bg",
+        height: int | None = None,
+    ) -> None:
+        super().__init__(parent, bd=0, highlightthickness=0, height=height if height is not None else 40)
+        self._pulse_rounded_card = True
+        self._radius = radius
+        self._pad = pad
+        self._fill_key = fill_key
+        self._outer_key = outer_key
+        self._fixed_height = height
+        self._theme = THEMES["dark"]
+        self._border_override: str | None = None
+
+        self.inner = tk.Frame(self, bd=0, highlightthickness=0)
+        self.inner._pulse_panel = fill_key == "panel"  # type: ignore[attr-defined]
+        self.inner._pulse_input = fill_key == "input_bg"  # type: ignore[attr-defined]
+        self._win_id = self.create_window(pad, pad, window=self.inner, anchor="nw")
+
+        self.bind("<Configure>", self._on_resize)
+        self.inner.bind("<Configure>", self._sync_height_from_inner)
+
+    def _sync_height_from_inner(self, _event: tk.Event | None = None) -> None:
+        if self._fixed_height is not None:
+            return
+        req_h = self.inner.winfo_reqheight() + self._pad * 2
+        if req_h > 0 and abs(self.winfo_reqheight() - req_h) > 1:
+            super().configure(height=req_h)
+
+    def _on_resize(self, event: tk.Event) -> None:
+        w = max(2, event.width - self._pad * 2)
+        h = max(2, event.height - self._pad * 2)
+        self.coords(self._win_id, self._pad, self._pad)
+        self.itemconfigure(self._win_id, width=w, height=h)
+        self._draw()
+
+    def _draw(self) -> None:
+        t = self._theme
+        outer_bg = t.get(self._outer_key, t["bg"])
+        fill = t.get(self._fill_key, t["panel"])
+        outline = self._border_override or t["border"]
+        super().configure(bg=outer_bg)
+        self.inner.configure(bg=fill)
+        self.delete("bg_shape")
+        w = max(self.winfo_width(), 4)
+        h = max(self.winfo_height(), 4)
+        pts = _rounded_rect_points(1, 1, w - 1, h - 1, self._radius)
+        shape = self.create_polygon(pts, smooth=True, fill=fill, outline=outline, width=1, tags="bg_shape")
+        self.tag_lower(shape)
+
+    def set_border_color(self, color: str | None) -> None:
+        self._border_override = color
+        self._draw()
+
+    def apply_theme(self, theme: dict[str, str]) -> None:
+        self._theme = theme
+        self._draw()
 
 
 def _create_pulse_icon(accent_color: str = "#4EC9B0", bg_color: str = "#1E1E1E") -> tk.PhotoImage:
@@ -99,19 +318,20 @@ def _configure_ttk_styles(style: ttk.Style, t: dict[str, str]) -> None:
     style.configure("Panel.TLabel", background=t["panel"], foreground=t["fg"], font=FONT_UI)
     style.configure("Muted.TLabel", background=t["panel"], foreground=t["muted"], font=("Segoe UI", 9))
 
-    style.configure("TNotebook", background=t["bg"], borderwidth=0, tabmargins=[2, 4, 2, 0])
+    style.configure("TNotebook", background=t["bg"], borderwidth=0, tabmargins=[4, 4, 4, 0])
     style.configure(
         "TNotebook.Tab",
         background=t["panel"],
-        foreground=t["fg"],
-        padding=[14, 6],
-        borderwidth=1,
-        font=FONT_UI,
+        foreground=t["muted"],
+        padding=[18, 8],
+        borderwidth=0,
+        font=FONT_BOLD,
+        focuscolor=t["bg"],
     )
     style.map(
         "TNotebook.Tab",
-        background=[("selected", t["bg"]), ("active", t["input_bg"])],
-        foreground=[("selected", t["accent"])],
+        background=[("selected", t["bg"]), ("active", t["hover"])],
+        foreground=[("selected", t["accent"]), ("active", t["fg"])],
     )
 
     style.configure(
@@ -119,17 +339,26 @@ def _configure_ttk_styles(style: ttk.Style, t: dict[str, str]) -> None:
         background=t["input_bg"],
         foreground=t["fg"],
         fieldbackground=t["input_bg"],
-        bordercolor=t["border"],
-        rowheight=26,
+        borderwidth=0,
+        relief="flat",
+        rowheight=32,
         font=FONT_UI,
     )
+    style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
     style.configure(
         "Treeview.Heading",
         background=t["panel"],
-        foreground=t["fg"],
+        foreground=t["muted"],
         bordercolor=t["border"],
+        borderwidth=0,
+        padding=[8, 7],
         font=FONT_BOLD,
         relief="flat",
+    )
+    style.map(
+        "Treeview.Heading",
+        background=[("active", t["hover"])],
+        foreground=[("active", t["fg"])],
     )
     style.map(
         "Treeview",
@@ -144,6 +373,7 @@ def _configure_ttk_styles(style: ttk.Style, t: dict[str, str]) -> None:
         foreground=t["fg"],
         arrowcolor=t["fg"],
         bordercolor=t["border"],
+        padding=[6, 4],
     )
     style.map(
         "TCombobox",
@@ -155,9 +385,15 @@ def _configure_ttk_styles(style: ttk.Style, t: dict[str, str]) -> None:
     style.configure(
         "Vertical.TScrollbar",
         background=t["panel"],
-        troughcolor=t["bg"],
-        bordercolor=t["border"],
-        arrowcolor=t["fg"],
+        troughcolor=t["input_bg"],
+        bordercolor=t["input_bg"],
+        arrowcolor=t["muted"],
+        relief="flat",
+        width=10,
+    )
+    style.map(
+        "Vertical.TScrollbar",
+        background=[("active", t["hover"])],
     )
     style.configure(
         "TRadiobutton",
@@ -172,31 +408,46 @@ def _make_button(
     text: str,
     command: Callable[[], Any],
     accent: bool = False,
-) -> tk.Button:
-    btn = tk.Button(
+    on_panel: bool | None = None,
+    radius: int | None = None,
+    padx: int = 15,
+    pady: int = 6,
+) -> RoundedButton:
+    if on_panel is None:
+        on_panel = bool(getattr(parent, "_pulse_panel", False))
+    return RoundedButton(
         parent,
         text=text,
         command=command,
-        font=FONT_BOLD if accent else FONT_UI,
-        relief="flat",
-        bd=1,
-        padx=12,
-        pady=5,
-        cursor="hand2",
+        accent=accent,
+        radius=radius,
+        padx=padx,
+        pady=pady,
+        on_panel=on_panel,
     )
-    btn._pulse_accent = accent  # type: ignore[attr-defined]
-    return btn
 
 
 def _apply_widget_theme_recursive(widget: tk.Misc, t: dict[str, str]) -> None:
-    """Рекурсивно применяет цвета темы ко всем стандартным tk-виджетам."""
+    """Рекурсивно применяет цвета темы ко всем стандартным и скруглённым виджетам."""
+    if getattr(widget, "_pulse_rounded_button", False):
+        widget.apply_theme(t)  # type: ignore[attr-defined]
+        return
+    if getattr(widget, "_pulse_rounded_card", False):
+        widget.apply_theme(t)  # type: ignore[attr-defined]
+        for child in widget.inner.winfo_children():  # type: ignore[attr-defined]
+            _apply_widget_theme_recursive(child, t)
+        return
+
     cls = widget.winfo_class()
     try:
         if cls in ("Tk", "Toplevel"):
             widget.configure(bg=t["bg"])
         elif cls == "Frame":
-            is_panel = getattr(widget, "_pulse_panel", False)
-            widget.configure(bg=t["panel"] if is_panel else t["bg"])
+            if getattr(widget, "_pulse_input", False):
+                widget.configure(bg=t["input_bg"])
+            else:
+                is_panel = getattr(widget, "_pulse_panel", False)
+                widget.configure(bg=t["panel"] if is_panel else t["bg"])
         elif cls == "Label":
             is_panel = getattr(widget, "_pulse_panel", False)
             is_accent = getattr(widget, "_pulse_accent", False)
@@ -206,7 +457,7 @@ def _apply_widget_theme_recursive(widget: tk.Misc, t: dict[str, str]) -> None:
         elif cls == "Button":
             is_accent = getattr(widget, "_pulse_accent", False)
             bg = t["accent"] if is_accent else t["panel"]
-            fg = "#111111" if (is_accent and t["bg"] == "#1E1E1E") else ("#FFFFFF" if is_accent else t["fg"])
+            fg = t["accent_fg"] if is_accent else t["fg"]
             widget.configure(
                 bg=bg,
                 fg=fg,
@@ -223,6 +474,7 @@ def _apply_widget_theme_recursive(widget: tk.Misc, t: dict[str, str]) -> None:
                 highlightcolor=t["accent"],
                 highlightthickness=1,
                 relief="flat",
+                readonlybackground=t["panel"],
             )
         elif cls == "Text":
             widget.configure(
@@ -230,12 +482,16 @@ def _apply_widget_theme_recursive(widget: tk.Misc, t: dict[str, str]) -> None:
                 fg=t["fg"],
                 insertbackground=t["fg"],
                 selectbackground=t["select_bg"],
-                highlightbackground=t["border"],
-                highlightthickness=1,
+                highlightbackground=t["input_bg"],
+                highlightthickness=0,
                 relief="flat",
+                bd=0,
+                padx=8,
+                pady=6,
             )
         elif cls == "Canvas":
-            widget.configure(bg=t["bg"], highlightthickness=0)
+            is_panel = getattr(widget, "_pulse_panel", False)
+            widget.configure(bg=t["panel"] if is_panel else t["bg"], highlightthickness=0)
     except tk.TclError:
         pass
 
@@ -977,10 +1233,17 @@ class PulseApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self) -> None:
-        # Верхняя панель
-        self.header = tk.Frame(self.root, padx=14, pady=10)
-        self.header._pulse_panel = True  # type: ignore[attr-defined]
-        self.header.pack(fill="x")
+        # Верхняя скруглённая панель-шапка
+        header_wrap = tk.Frame(self.root, padx=14, pady=10)
+        header_wrap.pack(fill="x")
+        self.header_card = RoundedCard(header_wrap, radius=12, pad=12, fill_key="panel", outer_key="bg", height=58)
+        self.header_card.pack(fill="x")
+        self.header = self.header_card.inner
+
+        # Минималистичная точка пульса
+        self.pulse_dot = tk.Canvas(self.header, width=12, height=12, bd=0, highlightthickness=0)
+        self.pulse_dot._pulse_panel = True  # type: ignore[attr-defined]
+        self.pulse_dot.pack(side="left", padx=(4, 8))
 
         title_lbl = tk.Label(self.header, text="Pulse", font=FONT_TITLE)
         title_lbl._pulse_panel = True  # type: ignore[attr-defined]
@@ -992,22 +1255,22 @@ class PulseApp:
         sub_lbl._pulse_muted = True  # type: ignore[attr-defined]
         sub_lbl.pack(side="left", padx=(8, 0))
 
-        self.btn_theme = _make_button(self.header, "Тема", self.toggle_theme)
+        self.btn_theme = _make_button(self.header, "Тема", self.toggle_theme, on_panel=True, radius=8, padx=13, pady=5)
         self.btn_theme.pack(side="right")
 
-        _make_button(self.header, "Настройки", self._open_settings).pack(side="right", padx=(0, 8))
+        _make_button(self.header, "Настройки", self._open_settings, on_panel=True, radius=8, padx=13, pady=5).pack(side="right", padx=(0, 8))
 
-        self.btn_autostart = _make_button(self.header, "", self._toggle_autostart)
+        self.btn_autostart = _make_button(self.header, "", self._toggle_autostart, on_panel=True, radius=8, padx=13, pady=5)
         self.btn_autostart.pack(side="right", padx=(0, 8))
         self._update_autostart_button()
 
         # Вкладки
         self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=12, pady=(8, 6))
+        self.notebook.pack(fill="both", expand=True, padx=14, pady=(2, 8))
 
-        self.tab_commands = ttk.Frame(self.notebook, padding=10)
-        self.tab_apps = ttk.Frame(self.notebook, padding=10)
-        self.tab_webhooks = ttk.Frame(self.notebook, padding=10)
+        self.tab_commands = ttk.Frame(self.notebook, padding=(4, 10, 4, 4))
+        self.tab_apps = ttk.Frame(self.notebook, padding=(4, 10, 4, 4))
+        self.tab_webhooks = ttk.Frame(self.notebook, padding=(4, 10, 4, 4))
 
         self.notebook.add(self.tab_commands, text="Команды")
         self.notebook.add(self.tab_apps, text="Приложения")
@@ -1017,40 +1280,44 @@ class PulseApp:
         self._build_apps_tab()
         self._build_webhooks_tab()
 
-        # Нижняя панель лога
-        log_frame = tk.Frame(self.root, padx=12, pady=8)
-        log_frame.pack(fill="x")
+        # Нижняя панель лога в скруглённой карточке
+        log_frame = tk.Frame(self.root, padx=14)
+        log_frame.pack(fill="x", pady=(0, 12))
 
         log_top = tk.Frame(log_frame)
-        log_top.pack(fill="x", pady=(0, 4))
-        tk.Label(log_top, text="Журнал событий", font=FONT_BOLD).pack(side="left")
-        _make_button(log_top, "Очистить", self._clear_log).pack(side="right")
+        log_top.pack(fill="x", pady=(0, 6))
+        lbl_log = tk.Label(log_top, text="Журнал событий", font=FONT_BOLD)
+        lbl_log._pulse_muted = True  # type: ignore[attr-defined]
+        lbl_log.pack(side="left", padx=(2, 0))
+        _make_button(log_top, "Очистить", self._clear_log, radius=6, padx=11, pady=3).pack(side="right")
 
-        log_box = tk.Frame(log_frame)
-        log_box.pack(fill="x")
-        self.txt_log = tk.Text(log_box, height=6, font=FONT_MONO, state="disabled", wrap="word")
+        self.log_card = RoundedCard(log_frame, radius=9, pad=6, fill_key="input_bg", outer_key="bg", height=128)
+        self.log_card.pack(fill="x")
+        log_box = self.log_card.inner
+        self.txt_log = tk.Text(log_box, height=5, font=FONT_MONO, state="disabled", wrap="word")
         log_scroll = ttk.Scrollbar(log_box, orient="vertical", command=self.txt_log.yview)
         self.txt_log.configure(yscrollcommand=log_scroll.set)
-        self.txt_log.pack(side="left", fill="x", expand=True)
+        self.txt_log.pack(side="left", fill="both", expand=True)
         log_scroll.pack(side="right", fill="y")
 
     def _build_commands_tab(self) -> None:
         bar = tk.Frame(self.tab_commands)
-        bar.pack(fill="x", pady=(0, 8))
-        _make_button(bar, "Добавить команду", self._add_command, accent=True).pack(side="left")
-        _make_button(bar, "Редактировать", self._edit_command).pack(side="left", padx=(8, 0))
-        _make_button(bar, "Удалить", self._delete_command).pack(side="left", padx=(8, 0))
-        _make_button(bar, "Тест", self._test_command).pack(side="right")
+        bar.pack(fill="x", pady=(0, 10))
+        _make_button(bar, "Добавить команду", self._add_command, accent=True, radius=9).pack(side="left")
+        _make_button(bar, "Редактировать", self._edit_command, radius=7).pack(side="left", padx=(8, 0))
+        _make_button(bar, "Удалить", self._delete_command, radius=7).pack(side="left", padx=(8, 0))
+        _make_button(bar, "Тест", self._test_command, radius=7, padx=18).pack(side="right")
 
-        tbl_frame = tk.Frame(self.tab_commands)
-        tbl_frame.pack(fill="both", expand=True)
+        tbl_card = RoundedCard(self.tab_commands, radius=10, pad=6, fill_key="input_bg", outer_key="bg", height=220)
+        tbl_card.pack(fill="both", expand=True)
+        tbl_frame = tbl_card.inner
         self.cmd_tree = ttk.Treeview(
             tbl_frame,
             columns=("name", "summary"),
             show="headings",
         )
-        self.cmd_tree.heading("name", text="Название")
-        self.cmd_tree.heading("summary", text="Действия и условия")
+        self.cmd_tree.heading("name", text="Название", anchor="w")
+        self.cmd_tree.heading("summary", text="Действия и условия", anchor="w")
         self.cmd_tree.column("name", width=220)
         self.cmd_tree.column("summary", width=560)
         scroll = ttk.Scrollbar(tbl_frame, orient="vertical", command=self.cmd_tree.yview)
@@ -1061,21 +1328,22 @@ class PulseApp:
 
     def _build_apps_tab(self) -> None:
         bar = tk.Frame(self.tab_apps)
-        bar.pack(fill="x", pady=(0, 8))
-        _make_button(bar, "Добавить приложение", self._add_app, accent=True).pack(side="left")
-        _make_button(bar, "Удалить", self._delete_app).pack(side="left", padx=(8, 0))
-        _make_button(bar, "Тест", self._test_app).pack(side="right")
+        bar.pack(fill="x", pady=(0, 10))
+        _make_button(bar, "Добавить приложение", self._add_app, accent=True, radius=9).pack(side="left")
+        _make_button(bar, "Удалить", self._delete_app, radius=7).pack(side="left", padx=(8, 0))
+        _make_button(bar, "Тест", self._test_app, radius=7, padx=18).pack(side="right")
 
-        tbl_frame = tk.Frame(self.tab_apps)
-        tbl_frame.pack(fill="both", expand=True)
+        tbl_card = RoundedCard(self.tab_apps, radius=10, pad=6, fill_key="input_bg", outer_key="bg", height=220)
+        tbl_card.pack(fill="both", expand=True)
+        tbl_frame = tbl_card.inner
         self.app_tree = ttk.Treeview(
             tbl_frame,
             columns=("name", "path", "type"),
             show="headings",
         )
-        self.app_tree.heading("name", text="Название")
-        self.app_tree.heading("path", text="Путь к .exe")
-        self.app_tree.heading("type", text="Тип")
+        self.app_tree.heading("name", text="Название", anchor="w")
+        self.app_tree.heading("path", text="Путь к .exe", anchor="w")
+        self.app_tree.heading("type", text="Тип", anchor="w")
         self.app_tree.column("name", width=180)
         self.app_tree.column("path", width=470)
         self.app_tree.column("type", width=120)
@@ -1086,22 +1354,23 @@ class PulseApp:
 
     def _build_webhooks_tab(self) -> None:
         bar = tk.Frame(self.tab_webhooks)
-        bar.pack(fill="x", pady=(0, 8))
-        _make_button(bar, "Добавить", self._add_webhook, accent=True).pack(side="left")
-        _make_button(bar, "Удалить", self._delete_webhook).pack(side="left", padx=(8, 0))
-        _make_button(bar, "Тест", self._test_webhook).pack(side="right")
+        bar.pack(fill="x", pady=(0, 10))
+        _make_button(bar, "Добавить", self._add_webhook, accent=True, radius=9).pack(side="left")
+        _make_button(bar, "Удалить", self._delete_webhook, radius=7).pack(side="left", padx=(8, 0))
+        _make_button(bar, "Тест", self._test_webhook, radius=7, padx=18).pack(side="right")
 
-        tbl_frame = tk.Frame(self.tab_webhooks)
-        tbl_frame.pack(fill="both", expand=True)
+        tbl_card = RoundedCard(self.tab_webhooks, radius=10, pad=6, fill_key="input_bg", outer_key="bg", height=220)
+        tbl_card.pack(fill="both", expand=True)
+        tbl_frame = tbl_card.inner
         self.wh_tree = ttk.Treeview(
             tbl_frame,
             columns=("name", "url", "method", "command"),
             show="headings",
         )
-        self.wh_tree.heading("name", text="Название")
-        self.wh_tree.heading("url", text="URL")
-        self.wh_tree.heading("method", text="Метод")
-        self.wh_tree.heading("command", text="Команда")
+        self.wh_tree.heading("name", text="Название", anchor="w")
+        self.wh_tree.heading("url", text="URL", anchor="w")
+        self.wh_tree.heading("method", text="Метод", anchor="w")
+        self.wh_tree.heading("command", text="Команда", anchor="w")
         self.wh_tree.column("name", width=160)
         self.wh_tree.column("url", width=360)
         self.wh_tree.column("method", width=80)
@@ -1120,6 +1389,16 @@ class PulseApp:
 
         _configure_ttk_styles(self.style, t)
         _apply_widget_theme_recursive(self.root, t)
+
+        # Обновляем минималистичную точку пульса в шапке
+        self.pulse_dot.configure(bg=t["panel"])
+        self.pulse_dot.delete("all")
+        self.pulse_dot.create_oval(1, 1, 11, 11, fill=t["accent"], outline="")
+
+        # Чередование строк в таблицах
+        for tree in (self.cmd_tree, self.app_tree, self.wh_tree):
+            tree.tag_configure("even", background=t["input_bg"])
+            tree.tag_configure("odd", background=t["row_alt"])
 
         self.txt_log.tag_configure("info", foreground=t["fg"])
         self.txt_log.tag_configure("success", foreground=t["success"])
@@ -1193,11 +1472,12 @@ class PulseApp:
     def refresh_apps(self) -> None:
         for item in self.app_tree.get_children():
             self.app_tree.delete(item)
-        for app in self.store.get_apps():
+        for idx, app in enumerate(self.store.get_apps()):
             self.app_tree.insert(
                 "",
                 "end",
                 values=(app.get("name", ""), app.get("path", ""), app.get("app_type", "Программа")),
+                tags=("odd" if idx % 2 else "even",),
             )
 
     def _add_app(self) -> None:
@@ -1242,7 +1522,7 @@ class PulseApp:
     def refresh_commands(self) -> None:
         for item in self.cmd_tree.get_children():
             self.cmd_tree.delete(item)
-        for cmd in self.store.get_commands():
+        for idx, cmd in enumerate(self.store.get_commands()):
             acts = cmd.get("actions", [])
             trigs = cmd.get("triggers", [])
             mode_lbl = "паралл." if cmd.get("execution_mode") == "parallel" else "посл."
@@ -1254,7 +1534,7 @@ class PulseApp:
             summary = f"{len(acts)} действ. ({mode_lbl}), {len(trigs)} усл."
             if act_preview:
                 summary += f" — {act_preview}"
-            self.cmd_tree.insert("", "end", values=(cmd.get("name", ""), summary))
+            self.cmd_tree.insert("", "end", values=(cmd.get("name", ""), summary), tags=("odd" if idx % 2 else "even",))
         import threading
         threading.Thread(target=self.cloud_client.sync_commands, kwargs={"force": True}, daemon=True).start()
 
@@ -1320,7 +1600,7 @@ class PulseApp:
     def refresh_webhooks(self) -> None:
         for item in self.wh_tree.get_children():
             self.wh_tree.delete(item)
-        for wh in self.store.get_webhooks():
+        for idx, wh in enumerate(self.store.get_webhooks()):
             self.wh_tree.insert(
                 "",
                 "end",
@@ -1330,6 +1610,7 @@ class PulseApp:
                     wh.get("method", "POST"),
                     wh.get("command", ""),
                 ),
+                tags=("odd" if idx % 2 else "even",),
             )
 
     def _add_webhook(self) -> None:
