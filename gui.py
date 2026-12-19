@@ -33,6 +33,7 @@ from monitor import TRIGGER_TREE, TriggerMonitor
 from server import PulseServer
 from telegram_bot import PulseTelegramBot
 from cloud_client import CloudRelayClient
+from hotkeys import HotkeyManager
 
 THEMES: dict[str, dict[str, str]] = {
     "dark": {
@@ -74,6 +75,7 @@ ACTION_TYPE_TO_LABEL = {
     "url": "Сайт (URL)",
     "script": "Скрипт",
     "webhook": "Вебхук",
+    "delay": "Задержка (сек)",
 }
 LABEL_TO_ACTION_TYPE = {v: k for k, v in ACTION_TYPE_TO_LABEL.items()}
 
@@ -523,8 +525,10 @@ def _apply_widget_theme_recursive(widget: tk.Misc, t: dict[str, str]) -> None:
         _apply_widget_theme_recursive(child, t)
 
 
-def _trigger_hints(subitem: str) -> tuple[str, str]:
+def _trigger_hints(subitem: str, category: str = "") -> tuple[str, str]:
     """Возвращает понятные подписи для полей X и Y в зависимости от выбранного триггера."""
+    if "Roblox" in category:
+        return "PlaceId режима Roblox X (например 2753915549):", "Цель Y (скрипт, путь, URL или вебхук):"
     if "пинг" in subitem:
         return "Порог пинга X (мс), например 120:", "Доп. заметка Y (необязательно):"
     if "скорость" in subitem:
@@ -874,6 +878,10 @@ class ActionCard(tk.Frame):
             self.lbl_target.configure(text="Вебхук:")
             cmb = ttk.Combobox(self.target_holder, textvariable=self.var_target, values=self.webhook_names)
             cmb.grid(row=0, column=0, sticky="ew")
+        elif atype == "delay":
+            self.lbl_target.configure(text="Секунды:")
+            ent = tk.Entry(self.target_holder, textvariable=self.var_target)
+            ent.grid(row=0, column=0, sticky="ew")
 
         _apply_widget_theme_recursive(self.target_holder, self.theme)
 
@@ -947,6 +955,7 @@ class CommandDialog(tk.Toplevel):
         data = command_data or {}
         self.var_name = tk.StringVar(value=data.get("name", ""))
         self.var_mode = tk.StringVar(value=data.get("execution_mode", "sequential"))
+        self.var_hotkey = tk.StringVar(value=data.get("hotkey", ""))
 
         self.action_cards: list[ActionCard] = []
         self.selected_card: ActionCard | None = None
@@ -988,10 +997,16 @@ class CommandDialog(tk.Toplevel):
         tk.Entry(body, textvariable=self.var_name).grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
 
         mode_row = tk.Frame(body)
-        mode_row.grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 10))
+        mode_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 10))
         tk.Label(mode_row, text="Выполнение:").pack(side="left", padx=(0, 10))
         ttk.Radiobutton(mode_row, text="Последовательно", value="sequential", variable=self.var_mode).pack(side="left", padx=(0, 10))
         ttk.Radiobutton(mode_row, text="Параллельно", value="parallel", variable=self.var_mode).pack(side="left")
+
+        tk.Label(mode_row, text="Горячая клавиша:").pack(side="left", padx=(24, 6))
+        tk.Entry(mode_row, textvariable=self.var_hotkey, width=16).pack(side="left")
+        lbl_hk_hint = tk.Label(mode_row, text="напр. ctrl+alt+1", font=("Segoe UI", 9))
+        lbl_hk_hint._pulse_muted = True  # type: ignore[attr-defined]
+        lbl_hk_hint.pack(side="left", padx=(6, 0))
 
         # Блок Действия
         act_header = tk.Frame(body)
@@ -1135,7 +1150,8 @@ class CommandDialog(tk.Toplevel):
         if not parent:
             return
         subitem = self.trig_tree.item(sel[0], "text")
-        hx, hy = _trigger_hints(subitem)
+        category = self.trig_tree.item(parent, "text")
+        hx, hy = _trigger_hints(subitem, category)
         self.lbl_x.configure(text=hx)
         self.lbl_y.configure(text=hy)
 
@@ -1188,6 +1204,7 @@ class CommandDialog(tk.Toplevel):
         cmd = {
             "name": name,
             "execution_mode": self.var_mode.get(),
+            "hotkey": self.var_hotkey.get().strip(),
             "actions": actions,
             "triggers": self.triggers,
         }
@@ -1214,6 +1231,11 @@ class PulseApp:
         self.style = ttk.Style(self.root)
         self.executor = CommandExecutor(self.store, log_fn=self.log)
         self.monitor = TriggerMonitor(self.store, self.executor, notify_fn=self._on_monitor_notify)
+        self.hotkeys = HotkeyManager(
+            self.store,
+            on_trigger=self.executor.execute_command,
+            log_fn=self.log,
+        )
         self.server = PulseServer(
             self.store,
             self.executor,
@@ -1241,6 +1263,7 @@ class PulseApp:
         self.log(msg_srv, "success" if ok_srv else "error")
         self.monitor.start()
         self.log("Мониторинг триггеров запущен", "info")
+        self.hotkeys.start()
         self.tg_bot.start()
         self.cloud_client.start()
 
@@ -1325,24 +1348,37 @@ class PulseApp:
 
     def _build_commands_tab(self) -> None:
         bar = tk.Frame(self.tab_commands)
-        bar.pack(fill="x", pady=(0, 10))
+        bar.pack(fill="x", pady=(0, 8))
         _make_button(bar, "Добавить команду", self._add_command, accent=True, radius=9).pack(side="left")
         _make_button(bar, "Редактировать", self._edit_command, radius=7).pack(side="left", padx=(8, 0))
         _make_button(bar, "Удалить", self._delete_command, radius=7).pack(side="left", padx=(8, 0))
         _make_button(bar, "Тест", self._test_command, radius=7, padx=18).pack(side="right")
+        _make_button(bar, "Экспорт", self._export_commands, radius=7, padx=12).pack(side="right", padx=(0, 6))
+        _make_button(bar, "Импорт", self._import_commands, radius=7, padx=12).pack(side="right", padx=(0, 6))
+
+        search_row = tk.Frame(self.tab_commands)
+        search_row.pack(fill="x", pady=(0, 8))
+        lbl_s = tk.Label(search_row, text="Поиск:")
+        lbl_s._pulse_muted = True  # type: ignore[attr-defined]
+        lbl_s.pack(side="left", padx=(2, 8))
+        self.var_cmd_search = tk.StringVar()
+        self.var_cmd_search.trace_add("write", lambda *_: self._render_commands_table())
+        tk.Entry(search_row, textvariable=self.var_cmd_search).pack(side="left", fill="x", expand=True)
 
         tbl_card = RoundedCard(self.tab_commands, radius=10, pad=6, fill_key="input_bg", outer_key="bg", height=220)
         tbl_card.pack(fill="both", expand=True)
         tbl_frame = tbl_card.inner
         self.cmd_tree = ttk.Treeview(
             tbl_frame,
-            columns=("name", "summary"),
+            columns=("name", "hotkey", "summary"),
             show="headings",
         )
         self.cmd_tree.heading("name", text="Название", anchor="w")
+        self.cmd_tree.heading("hotkey", text="Хоткей", anchor="w")
         self.cmd_tree.heading("summary", text="Действия и условия", anchor="w")
-        self.cmd_tree.column("name", width=220)
-        self.cmd_tree.column("summary", width=560)
+        self.cmd_tree.column("name", width=180)
+        self.cmd_tree.column("hotkey", width=110)
+        self.cmd_tree.column("summary", width=490)
         scroll = ttk.Scrollbar(tbl_frame, orient="vertical", command=self.cmd_tree.yview)
         self.cmd_tree.configure(yscrollcommand=scroll.set)
         self.cmd_tree.pack(side="left", fill="both", expand=True)
@@ -1351,10 +1387,19 @@ class PulseApp:
 
     def _build_apps_tab(self) -> None:
         bar = tk.Frame(self.tab_apps)
-        bar.pack(fill="x", pady=(0, 10))
+        bar.pack(fill="x", pady=(0, 8))
         _make_button(bar, "Добавить приложение", self._add_app, accent=True, radius=9).pack(side="left")
         _make_button(bar, "Удалить", self._delete_app, radius=7).pack(side="left", padx=(8, 0))
         _make_button(bar, "Тест", self._test_app, radius=7, padx=18).pack(side="right")
+
+        search_row = tk.Frame(self.tab_apps)
+        search_row.pack(fill="x", pady=(0, 8))
+        lbl_s = tk.Label(search_row, text="Поиск:")
+        lbl_s._pulse_muted = True  # type: ignore[attr-defined]
+        lbl_s.pack(side="left", padx=(2, 8))
+        self.var_app_search = tk.StringVar()
+        self.var_app_search.trace_add("write", lambda *_: self.refresh_apps())
+        tk.Entry(search_row, textvariable=self.var_app_search).pack(side="left", fill="x", expand=True)
 
         tbl_card = RoundedCard(self.tab_apps, radius=10, pad=6, fill_key="input_bg", outer_key="bg", height=220)
         tbl_card.pack(fill="both", expand=True)
@@ -1504,15 +1549,23 @@ class PulseApp:
 
     # --- Приложения ---
     def refresh_apps(self) -> None:
+        query = self.var_app_search.get().strip().lower() if hasattr(self, "var_app_search") else ""
         for item in self.app_tree.get_children():
             self.app_tree.delete(item)
-        for idx, app in enumerate(self.store.get_apps()):
+        row_idx = 0
+        for app in self.store.get_apps():
+            name = str(app.get("name", ""))
+            path = str(app.get("path", ""))
+            app_type = str(app.get("app_type", "Программа"))
+            if query and query not in f"{name} {path} {app_type}".lower():
+                continue
             self.app_tree.insert(
                 "",
                 "end",
-                values=(app.get("name", ""), app.get("path", ""), app.get("app_type", "Программа")),
-                tags=("odd" if idx % 2 else "even",),
+                values=(name, path, app_type),
+                tags=("odd" if row_idx % 2 else "even",),
             )
+            row_idx += 1
 
     def _add_app(self) -> None:
         path = filedialog.askopenfilename(
@@ -1553,10 +1606,14 @@ class PulseApp:
         self.log(f"Тест \"{name}\": {msg}", "success" if ok else "error")
 
     # --- Команды ---
-    def refresh_commands(self) -> None:
+    def _render_commands_table(self) -> None:
+        query = self.var_cmd_search.get().strip().lower() if hasattr(self, "var_cmd_search") else ""
         for item in self.cmd_tree.get_children():
             self.cmd_tree.delete(item)
-        for idx, cmd in enumerate(self.store.get_commands()):
+        row_idx = 0
+        for cmd in self.store.get_commands():
+            name = str(cmd.get("name", ""))
+            hotkey = str(cmd.get("hotkey", ""))
             acts = cmd.get("actions", [])
             trigs = cmd.get("triggers", [])
             mode_lbl = "паралл." if cmd.get("execution_mode") == "parallel" else "посл."
@@ -1568,9 +1625,79 @@ class PulseApp:
             summary = f"{len(acts)} действ. ({mode_lbl}), {len(trigs)} усл."
             if act_preview:
                 summary += f" — {act_preview}"
-            self.cmd_tree.insert("", "end", values=(cmd.get("name", ""), summary), tags=("odd" if idx % 2 else "even",))
-        import threading
+            if query and query not in f"{name} {hotkey} {summary}".lower():
+                continue
+            self.cmd_tree.insert(
+                "",
+                "end",
+                values=(name, hotkey or "—", summary),
+                tags=("odd" if row_idx % 2 else "even",),
+            )
+            row_idx += 1
+
+    def refresh_commands(self) -> None:
+        self._render_commands_table()
+        threading.Thread(target=self.hotkeys.reload, daemon=True).start()
         threading.Thread(target=self.cloud_client.sync_commands, kwargs={"force": True}, daemon=True).start()
+
+    def _export_commands(self) -> None:
+        cmds = self.store.get_commands()
+        if not cmds:
+            self.log("Нет команд для экспорта", "info")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Экспорт команд Pulse",
+            defaultextension=".json",
+            filetypes=[("JSON файлы", "*.json")],
+            initialfile="pulse_commands.json",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(cmds, f, ensure_ascii=False, indent=2)
+            self.log(f"Экспортировано команд: {len(cmds)} → {os.path.basename(path)}", "success")
+        except OSError as exc:
+            self.log(f"Ошибка экспорта команд: {exc}", "error")
+
+    def _import_commands(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Импорт команд Pulse",
+            filetypes=[("JSON файлы", "*.json"), ("Все файлы", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("commands"), list):
+                incoming = data["commands"]
+            elif isinstance(data, list):
+                incoming = data
+            else:
+                self.log("Неверный формат файла импорта команд", "error")
+                return
+
+            cmds = self.store.get_commands()
+            existing = {str(c.get("name", "")).lower(): i for i, c in enumerate(cmds)}
+            added = 0
+            for item in incoming:
+                if not isinstance(item, dict) or not str(item.get("name", "")).strip():
+                    continue
+                key = str(item["name"]).strip().lower()
+                if key in existing:
+                    cmds[existing[key]] = item
+                else:
+                    existing[key] = len(cmds)
+                    cmds.append(item)
+                added += 1
+            self.store.save_commands(cmds)
+            self.refresh_commands()
+            self.log(f"Импортировано команд: {added}", "success")
+        except (OSError, json.JSONDecodeError) as exc:
+            self.log(f"Ошибка импорта команд: {exc}", "error")
 
     def _add_command(self) -> None:
         def on_save(cmd_data: dict[str, Any]) -> None:
@@ -1704,6 +1831,7 @@ class PulseApp:
         self._update_subscription_label(info)
         active = bool(info.get("active", True))
         self.monitor.paused = not active
+        self.hotkeys.paused = not active
         if active:
             self._hide_lock_overlay()
         else:
@@ -1817,6 +1945,7 @@ class PulseApp:
                 pass
             self._tray_icon = None
         self.cloud_client.stop()
+        self.hotkeys.stop()
         self.tg_bot.stop()
         self.monitor.stop()
         self.server.stop()

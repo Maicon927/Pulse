@@ -6,6 +6,7 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime, time as dt_time
 import os
+import re
 import threading
 import time
 import webbrowser
@@ -46,6 +47,13 @@ TRIGGER_TREE: dict[str, list[str]] = {
         "Закрыть Y",
         "Отправить вебхук Y",
     ],
+    "При входе в режим Roblox X": [
+        "Запустить Y",
+        "Открыть URL Y",
+        "Закрыть Y",
+        "Свернуть Y",
+        "Отправить вебхук Y",
+    ],
     "По сети": [
         "Если пинг > X → уведомление",
         "Если интернет пропал → запустить Y",
@@ -62,6 +70,37 @@ TRIGGER_TREE: dict[str, list[str]] = {
         "Если время в диапазоне → закрыть Y",
     ],
 }
+
+
+_ROBLOX_PLACE_RE = re.compile(r"(?:placeid|place_id)\s*[=:]\s*(\d+)", re.IGNORECASE)
+
+
+def _get_latest_roblox_place_id() -> str | None:
+    """Читает последний PlaceId из самого свежего лога Roblox (%LOCALAPPDATA%\\Roblox\\logs)."""
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if not local_app:
+        return None
+    logs_dir = os.path.join(local_app, "Roblox", "logs")
+    if not os.path.isdir(logs_dir):
+        return None
+    try:
+        candidates = [
+            os.path.join(logs_dir, name)
+            for name in os.listdir(logs_dir)
+            if name.lower().endswith(".log")
+        ]
+        if not candidates:
+            return None
+        newest = max(candidates, key=lambda p: os.path.getmtime(p))
+        size = os.path.getsize(newest)
+        with open(newest, "rb") as f:
+            if size > 131072:
+                f.seek(-131072, os.SEEK_END)
+            tail = f.read().decode("utf-8", errors="ignore")
+        matches = _ROBLOX_PLACE_RE.findall(tail)
+        return matches[-1] if matches else None
+    except OSError:
+        return None
 
 
 def _match_process(needle: str, proc_names: set[str], proc_exes: set[str]) -> bool:
@@ -154,6 +193,7 @@ class TriggerMonitor:
         self._prev_active_window: tuple[str, str] = ("", "")
         self._prev_internet: bool = True
         self._prev_ssid: str | None = None
+        self._prev_roblox_place_id: str | None = None
 
         # Состояние срабатывания триггеров с порогом/временем, чтобы не спамить каждый тик
         self._fired_states: dict[str, bool] = {}
@@ -169,6 +209,7 @@ class TriggerMonitor:
         self._prev_drives = set(net.get_removable_drives())
         self._prev_internet = net.check_internet()
         self._prev_ssid = net.get_wifi_ssid()
+        self._prev_roblox_place_id = _get_latest_roblox_place_id()
 
         self._thread = threading.Thread(target=self._loop, name="PulseMonitor", daemon=True)
         self._thread.start()
@@ -287,6 +328,11 @@ class TriggerMonitor:
         if any(t.get("category") == "По устройству" for t in triggers):
             battery_pct, battery_plugged = net.get_battery_status()
 
+        cur_place_id: str | None = self._prev_roblox_place_id
+        has_roblox_place_triggers = any(t.get("category") == "При входе в режим Roblox X" for t in triggers)
+        if has_roblox_place_triggers:
+            cur_place_id = _get_latest_roblox_place_id() if _match_process("roblox", cur_names, cur_exes) else None
+
         now_t = datetime.now().time()
 
         for idx, trig in enumerate(triggers):
@@ -316,6 +362,12 @@ class TriggerMonitor:
                 is_active = needle in active_proc or needle in active_title
                 if not was_active and is_active:
                     self.executor.log(f"Триггер: активно окно '{x_val}'", "info")
+                    self._execute_subitem_action(sub, y_val)
+
+            elif cat == "При входе в режим Roblox X" and x_val:
+                target_place = x_val.strip()
+                if cur_place_id == target_place and self._prev_roblox_place_id != target_place:
+                    self.executor.log(f"Триггер: вход в режим Roblox PlaceId {target_place}", "info")
                     self._execute_subitem_action(sub, y_val)
 
             elif cat == "По сети" and check_network_now:
@@ -398,6 +450,8 @@ class TriggerMonitor:
         self._prev_proc_exes = cur_exes
         self._prev_active_window = (active_proc, active_title)
         self._prev_drives = cur_drives
+        if has_roblox_place_triggers:
+            self._prev_roblox_place_id = cur_place_id
         if check_network_now and has_net_triggers:
             self._prev_internet = cur_internet
             self._prev_ssid = cur_ssid

@@ -58,12 +58,36 @@ class PulseTelegramBot:
 
         keyboard.append([
             {"text": "Список команд"},
+            {"text": "Управление ПК"},
+        ])
+        keyboard.append([
             {"text": "Статус ПК"},
         ])
         return {
             "keyboard": keyboard,
             "resize_keyboard": True,
             "one_time_keyboard": False,
+        }
+
+    def _build_pc_control_keyboard(self) -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "Громкость −", "callback_data": "sys:vol_down"},
+                    {"text": "Без звука", "callback_data": "sys:vol_mute"},
+                    {"text": "Громкость +", "callback_data": "sys:vol_up"},
+                ],
+                [
+                    {"text": "Спящий режим", "callback_data": "sys:pc_sleep"},
+                ],
+                [
+                    {"text": "Перезагрузка", "callback_data": "sys:pc_reboot"},
+                    {"text": "Выключение", "callback_data": "sys:pc_shutdown"},
+                ],
+                [
+                    {"text": "Отмена выключения", "callback_data": "sys:pc_cancel_shutdown"},
+                ],
+            ]
         }
 
     def _build_inline_commands_keyboard(self) -> dict[str, Any]:
@@ -166,6 +190,13 @@ class PulseTelegramBot:
                 return
 
             data = str(cb.get("data", ""))
+            if data.startswith("sys:"):
+                sys_key = data.split(":", 1)[1].strip()
+                self._answer_callback(token, cb_id, "Выполняю...")
+                result = self._execute_via_app_api(f"__sys__:{sys_key}")
+                self._send_message(token, chat_id, result, reply_markup=self._build_pc_control_keyboard())
+                return
+
             if data == "refresh":
                 self._answer_callback(token, cb_id, "Список обновлён")
                 self._send_message(
@@ -217,6 +248,10 @@ class PulseTelegramBot:
                     "Быстрый запуск:",
                     reply_markup=self._build_inline_commands_keyboard(),
                 )
+            return
+
+        if lower in ("/pc", "/control", "управление пк"):
+            self._send_message(token, chat_id, "Управление ПК:", reply_markup=self._build_pc_control_keyboard())
             return
 
         if lower in ("/status", "статус пк"):

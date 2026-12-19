@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from typing import Any, Callable
 
@@ -373,6 +374,48 @@ def minimize_window_by_target(target: str) -> tuple[bool, str]:
     return False, f"Окно '{target}' не найдено"
 
 
+def _tap_virtual_key(vk_code: int, times: int = 1) -> None:
+    user32 = ctypes.windll.user32
+    KEYEVENTF_KEYUP = 0x0002
+    for _ in range(max(1, times)):
+        user32.keybd_event(vk_code, 0, 0, 0)
+        user32.keybd_event(vk_code, 0, KEYEVENTF_KEYUP, 0)
+        time.sleep(0.03)
+
+
+def execute_system_action(action_key: str) -> tuple[bool, str]:
+    """Выполняет системную команду ПК (громкость и питание Windows)."""
+    key = (action_key or "").strip().lower()
+    VK_VOLUME_MUTE = 0xAD
+    VK_VOLUME_DOWN = 0xAE
+    VK_VOLUME_UP = 0xAF
+    try:
+        if key == "vol_up":
+            _tap_virtual_key(VK_VOLUME_UP, times=5)
+            return True, "Громкость увеличена (+10%)"
+        if key == "vol_down":
+            _tap_virtual_key(VK_VOLUME_DOWN, times=5)
+            return True, "Громкость уменьшена (-10%)"
+        if key == "vol_mute":
+            _tap_virtual_key(VK_VOLUME_MUTE, times=1)
+            return True, "Звук переключён (Mute)"
+        if key == "pc_shutdown":
+            subprocess.Popen(["shutdown", "/s", "/t", "10"])
+            return True, "Выключение ПК через 10 сек (отмена: /cancel)"
+        if key == "pc_reboot":
+            subprocess.Popen(["shutdown", "/r", "/t", "10"])
+            return True, "Перезагрузка ПК через 10 сек (отмена: /cancel)"
+        if key == "pc_cancel_shutdown":
+            subprocess.Popen(["shutdown", "/a"])
+            return True, "Выключение / перезагрузка отменены"
+        if key == "pc_sleep":
+            subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+            return True, "ПК переводится в спящий режим"
+        return False, f"Неизвестная системная команда: {action_key}"
+    except Exception as exc:
+        return False, f"Ошибка системной команды '{action_key}': {exc}"
+
+
 class CommandExecutor:
     """Исполнитель команд, действий и вебхуков с логированием."""
 
@@ -468,12 +511,27 @@ class CommandExecutor:
         if action_type == "webhook":
             return self.execute_webhook(resolved or target, variables)
 
+        if action_type == "delay":
+            raw_sec = (resolved or target or "0").replace(",", ".").strip()
+            try:
+                seconds = max(0.0, float(raw_sec))
+            except ValueError:
+                return False, f"Некорректная задержка: '{raw_sec}'"
+            time.sleep(seconds)
+            return True, f"Пауза {seconds:g} сек."
+
         return False, f"Неизвестный тип действия: {action_type}"
 
     def execute_command(self, command_or_name: dict[str, Any] | str) -> tuple[bool, str]:
         """Выполняет все действия команды (последовательно или параллельно)."""
         if isinstance(command_or_name, str):
-            cmd = self.store.get_command_by_name(command_or_name)
+            raw_name = command_or_name.strip()
+            if raw_name.lower().startswith("__sys__:"):
+                sys_key = raw_name.split(":", 1)[1].strip()
+                ok, msg = execute_system_action(sys_key)
+                self.log(msg, "success" if ok else "error")
+                return ok, msg
+            cmd = self.store.get_command_by_name(raw_name)
             if not cmd:
                 msg = f"Команда '{command_or_name}' не найдена"
                 self.log(msg, "error")

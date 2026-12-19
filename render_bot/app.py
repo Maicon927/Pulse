@@ -515,9 +515,59 @@ def _build_reply_kb(commands: list[str]) -> dict[str, Any]:
             row = []
     if row:
         kb.append(row)
-    kb.append([{"text": "Список команд"}, {"text": "Статус ПК"}])
-    kb.append([{"text": "Подписка"}])
+    kb.append([{"text": "Список команд"}, {"text": "Управление ПК"}])
+    kb.append([{"text": "Статус ПК"}, {"text": "Подписка"}])
     return {"keyboard": kb, "resize_keyboard": True, "one_time_keyboard": False}
+
+
+def _build_pc_control_kb() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Громкость −", "callback_data": "sys:vol_down"},
+                {"text": "Без звука", "callback_data": "sys:vol_mute"},
+                {"text": "Громкость +", "callback_data": "sys:vol_up"},
+            ],
+            [
+                {"text": "Спящий режим", "callback_data": "sys:pc_sleep"},
+            ],
+            [
+                {"text": "Перезагрузка", "callback_data": "sys:pc_reboot"},
+                {"text": "Выключение", "callback_data": "sys:pc_shutdown"},
+            ],
+            [
+                {"text": "Отмена выключения", "callback_data": "sys:pc_cancel_shutdown"},
+            ],
+        ]
+    }
+
+
+SYS_ACTION_LABELS = {
+    "vol_up": "Громкость +10%",
+    "vol_down": "Громкость −10%",
+    "vol_mute": "Без звука (Mute)",
+    "pc_sleep": "Спящий режим",
+    "pc_reboot": "Перезагрузка ПК",
+    "pc_shutdown": "Выключение ПК",
+    "pc_cancel_shutdown": "Отмена выключения",
+}
+
+SYS_TEXT_ALIASES = {
+    "/volup": "vol_up",
+    "/voldown": "vol_down",
+    "/mute": "vol_mute",
+    "/sleep": "pc_sleep",
+    "/reboot": "pc_reboot",
+    "/shutdown": "pc_shutdown",
+    "/cancel": "pc_cancel_shutdown",
+    "громкость +": "vol_up",
+    "громкость -": "vol_down",
+    "без звука": "vol_mute",
+    "спящий режим": "pc_sleep",
+    "перезагрузка": "pc_reboot",
+    "выключение": "pc_shutdown",
+    "отмена выключения": "pc_cancel_shutdown",
+}
 
 
 def _build_inline_kb(commands: list[str]) -> dict[str, Any]:
@@ -563,6 +613,17 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
             return
 
         commands = json.loads(binding["commands_json"] or "[]")
+        if data.startswith("sys:"):
+            sys_key = data.split(":", 1)[1].strip()
+            if sys_key in SYS_ACTION_LABELS:
+                _enqueue_command(binding["hwid"], chat_id, f"__sys__:{sys_key}")
+                label = SYS_ACTION_LABELS[sys_key]
+                _tg_answer_cb(cb_id, f"Отправлено: {label}")
+                _tg_send(chat_id, f"Команда «{label}» отправлена на ПК...", _build_pc_control_kb())
+            else:
+                _tg_answer_cb(cb_id, "Неизвестная команда")
+            return
+
         if data == "refresh":
             _tg_answer_cb(cb_id, "Список обновлён")
             _tg_send(chat_id, "Команды Pulse:", _build_inline_kb(commands))
@@ -714,6 +775,16 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
         else:
             _tg_send(chat_id, f"Меню Pulse ({sub_info['message']}):", _build_reply_kb(commands))
             _tg_send(chat_id, "Быстрый запуск:", _build_inline_kb(commands))
+        return
+
+    if lower in ("/pc", "/control", "управление пк"):
+        _tg_send(chat_id, "Управление ПК:", _build_pc_control_kb())
+        return
+
+    if lower in SYS_TEXT_ALIASES:
+        sys_key = SYS_TEXT_ALIASES[lower]
+        _enqueue_command(binding["hwid"], chat_id, f"__sys__:{sys_key}")
+        _tg_send(chat_id, f"Команда «{SYS_ACTION_LABELS[sys_key]}» отправлена на ПК...", _build_pc_control_kb())
         return
 
     if lower in ("/status", "статус пк"):
