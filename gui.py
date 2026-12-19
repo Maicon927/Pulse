@@ -1,0 +1,1344 @@
+"""Графический интерфейс Pulse (Tkinter) с поддержкой тем, вкладок и редактора команд."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from typing import Any, Callable
+
+import autostart
+from core import (
+    CommandExecutor,
+    DataStore,
+    detect_app_type,
+    extract_variables,
+    launch_target,
+)
+import hwid as hwid_mod
+from monitor import TRIGGER_TREE, TriggerMonitor
+from server import PulseServer
+
+THEMES: dict[str, dict[str, str]] = {
+    "dark": {
+        "bg": "#1E1E1E",
+        "panel": "#252526",
+        "fg": "#D4D4D4",
+        "accent": "#4EC9B0",
+        "error": "#F44747",
+        "success": "#6A9955",
+        "border": "#3C3C3C",
+        "input_bg": "#2D2D2D",
+        "select_bg": "#264F78",
+        "muted": "#8E8E8E",
+    },
+    "light": {
+        "bg": "#FFFFFF",
+        "panel": "#F3F3F3",
+        "fg": "#1E1E1E",
+        "accent": "#007ACC",
+        "error": "#D32F2F",
+        "success": "#388E3C",
+        "border": "#CCCCCC",
+        "input_bg": "#FFFFFF",
+        "select_bg": "#CCE8FF",
+        "muted": "#666666",
+    },
+}
+
+ACTION_TYPE_TO_LABEL = {
+    "app": "Приложение из списка",
+    "url": "Сайт (URL)",
+    "script": "Скрипт",
+    "webhook": "Вебхук",
+}
+LABEL_TO_ACTION_TYPE = {v: k for k, v in ACTION_TYPE_TO_LABEL.items()}
+
+FONT_UI = ("Segoe UI", 10)
+FONT_BOLD = ("Segoe UI", 10, "bold")
+FONT_TITLE = ("Segoe UI", 14, "bold")
+FONT_MONO = ("Consolas", 9)
+
+
+def _create_pulse_icon(accent_color: str = "#4EC9B0", bg_color: str = "#1E1E1E") -> tk.PhotoImage:
+    """Создаёт минималистичную иконку 32x32 с линией пульса."""
+    img = tk.PhotoImage(width=32, height=32)
+    img.put(bg_color, to=(0, 0, 32, 32))
+    # Рамка по краям
+    img.put("#3C3C3C", to=(0, 0, 32, 1))
+    img.put("#3C3C3C", to=(0, 31, 32, 32))
+    img.put("#3C3C3C", to=(0, 0, 1, 32))
+    img.put("#3C3C3C", to=(31, 0, 32, 32))
+
+    # Точки ломаной линии пульса
+    points = [
+        (3, 16), (8, 16), (11, 10), (14, 24),
+        (18, 6), (21, 20), (24, 16), (29, 16),
+    ]
+    for (x1, y1), (x2, y2) in zip(points, points[1:]):
+        steps = max(abs(x2 - x1), abs(y2 - y1), 1)
+        for s in range(steps + 1):
+            x = round(x1 + (x2 - x1) * s / steps)
+            y = round(y1 + (y2 - y1) * s / steps)
+            img.put(accent_color, to=(x, y, min(31, x + 2), min(31, y + 2)))
+    return img
+
+
+def _configure_ttk_styles(style: ttk.Style, t: dict[str, str]) -> None:
+    """Настраивает ttk.Style под выбранную палитру."""
+    style.theme_use("clam")
+
+    style.configure(".", background=t["bg"], foreground=t["fg"], font=FONT_UI, bordercolor=t["border"])
+    style.configure("TFrame", background=t["bg"])
+    style.configure("Panel.TFrame", background=t["panel"])
+    style.configure("TLabel", background=t["bg"], foreground=t["fg"], font=FONT_UI)
+    style.configure("Panel.TLabel", background=t["panel"], foreground=t["fg"], font=FONT_UI)
+    style.configure("Muted.TLabel", background=t["panel"], foreground=t["muted"], font=("Segoe UI", 9))
+
+    style.configure("TNotebook", background=t["bg"], borderwidth=0, tabmargins=[2, 4, 2, 0])
+    style.configure(
+        "TNotebook.Tab",
+        background=t["panel"],
+        foreground=t["fg"],
+        padding=[14, 6],
+        borderwidth=1,
+        font=FONT_UI,
+    )
+    style.map(
+        "TNotebook.Tab",
+        background=[("selected", t["bg"]), ("active", t["input_bg"])],
+        foreground=[("selected", t["accent"])],
+    )
+
+    style.configure(
+        "Treeview",
+        background=t["input_bg"],
+        foreground=t["fg"],
+        fieldbackground=t["input_bg"],
+        bordercolor=t["border"],
+        rowheight=26,
+        font=FONT_UI,
+    )
+    style.configure(
+        "Treeview.Heading",
+        background=t["panel"],
+        foreground=t["fg"],
+        bordercolor=t["border"],
+        font=FONT_BOLD,
+        relief="flat",
+    )
+    style.map(
+        "Treeview",
+        background=[("selected", t["select_bg"])],
+        foreground=[("selected", t["fg"])],
+    )
+
+    style.configure(
+        "TCombobox",
+        fieldbackground=t["input_bg"],
+        background=t["panel"],
+        foreground=t["fg"],
+        arrowcolor=t["fg"],
+        bordercolor=t["border"],
+    )
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", t["input_bg"])],
+        selectbackground=[("readonly", t["select_bg"])],
+        selectforeground=[("readonly", t["fg"])],
+    )
+
+    style.configure(
+        "Vertical.TScrollbar",
+        background=t["panel"],
+        troughcolor=t["bg"],
+        bordercolor=t["border"],
+        arrowcolor=t["fg"],
+    )
+    style.configure(
+        "TRadiobutton",
+        background=t["bg"],
+        foreground=t["fg"],
+        font=FONT_UI,
+    )
+
+
+def _make_button(
+    parent: tk.Misc,
+    text: str,
+    command: Callable[[], Any],
+    accent: bool = False,
+) -> tk.Button:
+    btn = tk.Button(
+        parent,
+        text=text,
+        command=command,
+        font=FONT_BOLD if accent else FONT_UI,
+        relief="flat",
+        bd=1,
+        padx=12,
+        pady=5,
+        cursor="hand2",
+    )
+    btn._pulse_accent = accent  # type: ignore[attr-defined]
+    return btn
+
+
+def _apply_widget_theme_recursive(widget: tk.Misc, t: dict[str, str]) -> None:
+    """Рекурсивно применяет цвета темы ко всем стандартным tk-виджетам."""
+    cls = widget.winfo_class()
+    try:
+        if cls in ("Tk", "Toplevel"):
+            widget.configure(bg=t["bg"])
+        elif cls == "Frame":
+            is_panel = getattr(widget, "_pulse_panel", False)
+            widget.configure(bg=t["panel"] if is_panel else t["bg"])
+        elif cls == "Label":
+            is_panel = getattr(widget, "_pulse_panel", False)
+            is_accent = getattr(widget, "_pulse_accent", False)
+            is_muted = getattr(widget, "_pulse_muted", False)
+            fg = t["accent"] if is_accent else (t["muted"] if is_muted else t["fg"])
+            widget.configure(bg=t["panel"] if is_panel else t["bg"], fg=fg)
+        elif cls == "Button":
+            is_accent = getattr(widget, "_pulse_accent", False)
+            bg = t["accent"] if is_accent else t["panel"]
+            fg = "#111111" if (is_accent and t["bg"] == "#1E1E1E") else ("#FFFFFF" if is_accent else t["fg"])
+            widget.configure(
+                bg=bg,
+                fg=fg,
+                activebackground=t["select_bg"],
+                activeforeground=t["fg"],
+                highlightbackground=t["border"],
+            )
+        elif cls == "Entry":
+            widget.configure(
+                bg=t["input_bg"],
+                fg=t["fg"],
+                insertbackground=t["fg"],
+                highlightbackground=t["border"],
+                highlightcolor=t["accent"],
+                highlightthickness=1,
+                relief="flat",
+            )
+        elif cls == "Text":
+            widget.configure(
+                bg=t["input_bg"],
+                fg=t["fg"],
+                insertbackground=t["fg"],
+                selectbackground=t["select_bg"],
+                highlightbackground=t["border"],
+                highlightthickness=1,
+                relief="flat",
+            )
+        elif cls == "Canvas":
+            widget.configure(bg=t["bg"], highlightthickness=0)
+    except tk.TclError:
+        pass
+
+    for child in widget.winfo_children():
+        _apply_widget_theme_recursive(child, t)
+
+
+def _trigger_hints(subitem: str) -> tuple[str, str]:
+    """Возвращает понятные подписи для полей X и Y в зависимости от выбранного триггера."""
+    if "пинг" in subitem:
+        return "Порог пинга X (мс), например 120:", "Доп. заметка Y (необязательно):"
+    if "скорость" in subitem:
+        return "Порог скорости X (Мбит/с), например 10:", "Доп. заметка Y (необязательно):"
+    if "интернет пропал" in subitem:
+        return "Условие X (оставьте пустым):", "Что запустить Y (путь/команда):"
+    if "Wi-Fi" in subitem:
+        return "Имя сети Wi-Fi (SSID) X:", "Программа/процесс Y:"
+    if "флешка" in subitem:
+        return "Фильтр буквы диска X (необязательно):", "Действие Y (папка откроется сама):"
+    if "заряд" in subitem:
+        return "Порог заряда X (%), например 20:", "Доп. заметка Y (необязательно):"
+    if "времени" in subitem or "время" in subitem:
+        return "Диапазон времени X (ЧЧ:ММ-ЧЧ:ММ):", "Программа/процесс Y:"
+    return "Цель X (имя процесса/окна, например notepad.exe):", "Цель Y (путь, URL, процесс или вебхук):"
+
+
+class AppDialog(tk.Toplevel):
+    """Диалог добавления приложения с автоопределением типа."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        theme: dict[str, str],
+        initial_path: str = "",
+        on_save: Callable[[dict[str, str]], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("Добавить приложение")
+        self.resizable(True, False)
+        self.minsize(420, 210)
+        self.transient(parent)
+        self.grab_set()
+        self.on_save = on_save
+
+        base_name = os.path.splitext(os.path.basename(initial_path))[0] if initial_path else ""
+        detected = detect_app_type(initial_path, base_name)
+
+        self.var_name = tk.StringVar(value=base_name)
+        self.var_path = tk.StringVar(value=initial_path)
+        self.var_type = tk.StringVar(value=detected)
+
+        frame = tk.Frame(self, padx=16, pady=14)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+
+        tk.Label(frame, text="Название:").grid(row=0, column=0, sticky="w", pady=4)
+        tk.Entry(frame, textvariable=self.var_name).grid(row=0, column=1, columnspan=2, sticky="ew", pady=4, padx=(8, 0))
+
+        tk.Label(frame, text="Путь к .exe:").grid(row=1, column=0, sticky="w", pady=4)
+        tk.Entry(frame, textvariable=self.var_path).grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 6))
+        _make_button(frame, "Обзор", self._browse).grid(row=1, column=2, pady=4)
+
+        tk.Label(frame, text="Тип:").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            frame,
+            textvariable=self.var_type,
+            values=["Steam", "Roblox", "Программа"],
+            state="readonly",
+        ).grid(row=2, column=1, columnspan=2, sticky="ew", pady=4, padx=(8, 0))
+
+        btns = tk.Frame(frame)
+        btns.grid(row=3, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        _make_button(btns, "Отмена", self.destroy).pack(side="right", padx=(8, 0))
+        _make_button(btns, "Сохранить", self._save, accent=True).pack(side="right")
+
+        _apply_widget_theme_recursive(self, theme)
+
+    def _browse(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="Выбор приложения",
+            filetypes=[("Исполняемые файлы", "*.exe;*.lnk;*.url"), ("Все файлы", "*.*")],
+        )
+        if path:
+            self.var_path.set(path)
+            if not self.var_name.get().strip():
+                self.var_name.set(os.path.splitext(os.path.basename(path))[0])
+            self.var_type.set(detect_app_type(path, self.var_name.get()))
+
+    def _save(self) -> None:
+        name = self.var_name.get().strip()
+        path = self.var_path.get().strip()
+        if not name or not path:
+            messagebox.showwarning("Pulse", "Укажите название и путь к приложению.", parent=self)
+            return
+        if self.on_save:
+            self.on_save({"name": name, "path": path, "app_type": self.var_type.get()})
+        self.destroy()
+
+
+class WebhookDialog(tk.Toplevel):
+    """Диалог создания/редактирования вебхука."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        theme: dict[str, str],
+        commands: list[str],
+        on_save: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("Новый вебхук")
+        self.minsize(460, 340)
+        self.transient(parent)
+        self.grab_set()
+        self.on_save = on_save
+
+        self.var_name = tk.StringVar()
+        self.var_url = tk.StringVar()
+        self.var_method = tk.StringVar(value="POST")
+        self.var_command = tk.StringVar()
+
+        frame = tk.Frame(self, padx=16, pady=14)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+
+        tk.Label(frame, text="Название:").grid(row=0, column=0, sticky="w", pady=4)
+        tk.Entry(frame, textvariable=self.var_name).grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        tk.Label(frame, text="URL:").grid(row=1, column=0, sticky="w", pady=4)
+        tk.Entry(frame, textvariable=self.var_url).grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        tk.Label(frame, text="Метод:").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            frame,
+            textvariable=self.var_method,
+            values=["POST", "GET", "PUT", "PATCH"],
+            state="readonly",
+        ).grid(row=2, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        tk.Label(frame, text="Заголовки (JSON):").grid(row=3, column=0, sticky="nw", pady=4)
+        self.txt_headers = tk.Text(frame, height=3, font=FONT_MONO)
+        self.txt_headers.insert("1.0", '{"Content-Type": "application/json"}')
+        self.txt_headers.grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        tk.Label(frame, text="Шаблон тела:").grid(row=4, column=0, sticky="nw", pady=4)
+        self.txt_body = tk.Text(frame, height=3, font=FONT_MONO)
+        self.txt_body.insert("1.0", '{"event": "pulse"}')
+        self.txt_body.grid(row=4, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        tk.Label(frame, text="Команда (входящий):").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Combobox(frame, textvariable=self.var_command, values=[""] + commands).grid(
+            row=5, column=1, sticky="ew", pady=4, padx=(8, 0)
+        )
+
+        btns = tk.Frame(frame)
+        btns.grid(row=6, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        _make_button(btns, "Отмена", self.destroy).pack(side="right", padx=(8, 0))
+        _make_button(btns, "Сохранить", self._save, accent=True).pack(side="right")
+
+        _apply_widget_theme_recursive(self, theme)
+
+    def _save(self) -> None:
+        name = self.var_name.get().strip()
+        if not name:
+            messagebox.showwarning("Pulse", "Укажите название вебхука.", parent=self)
+            return
+        headers_raw = self.txt_headers.get("1.0", "end").strip()
+        try:
+            headers = json.loads(headers_raw) if headers_raw else {}
+        except json.JSONDecodeError:
+            messagebox.showerror("Pulse", "Некорректный JSON в заголовках.", parent=self)
+            return
+
+        data = {
+            "name": name,
+            "url": self.var_url.get().strip(),
+            "method": self.var_method.get(),
+            "headers": headers,
+            "body_template": self.txt_body.get("1.0", "end").strip(),
+            "command": self.var_command.get().strip(),
+        }
+        if self.on_save:
+            self.on_save(data)
+        self.destroy()
+
+
+class SettingsDialog(tk.Toplevel):
+    """Окно настроек Telegram и HWID."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        store: DataStore,
+        theme: dict[str, str],
+        log_fn: Callable[[str, str], None],
+    ) -> None:
+        super().__init__(parent)
+        self.store = store
+        self.log_fn = log_fn
+        self.title("Настройки Pulse")
+        self.minsize(460, 270)
+        self.transient(parent)
+        self.grab_set()
+
+        settings = store.get_settings()
+        self.var_tg_token = tk.StringVar(value=settings.get("telegram_token", ""))
+        self.var_tg_chat = tk.StringVar(value=settings.get("telegram_chat_id", ""))
+        self.var_hwid_url = tk.StringVar(value=settings.get("hwid_check_url", ""))
+        self.local_hwid = hwid_mod.get_hwid() or "не определён"
+
+        frame = tk.Frame(self, padx=16, pady=14)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+
+        tk.Label(frame, text="Telegram Bot Token:").grid(row=0, column=0, sticky="w", pady=4)
+        tk.Entry(frame, textvariable=self.var_tg_token).grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        tk.Label(frame, text="Telegram Chat ID:").grid(row=1, column=0, sticky="w", pady=4)
+        tk.Entry(frame, textvariable=self.var_tg_chat).grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        tk.Label(frame, text="URL проверки HWID:").grid(row=2, column=0, sticky="w", pady=4)
+        tk.Entry(frame, textvariable=self.var_hwid_url).grid(row=2, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        tk.Label(frame, text="Локальный HWID:").grid(row=3, column=0, sticky="w", pady=4)
+        hwid_box = tk.Frame(frame)
+        hwid_box.grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
+        hwid_entry = tk.Entry(hwid_box)
+        hwid_entry.insert(0, self.local_hwid)
+        hwid_entry.configure(state="readonly")
+        hwid_entry.pack(side="left", fill="x", expand=True)
+        _make_button(hwid_box, "Проверить", self._check_hwid).pack(side="left", padx=(6, 0))
+
+        btns = tk.Frame(frame)
+        btns.grid(row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        _make_button(btns, "Отмена", self.destroy).pack(side="right", padx=(8, 0))
+        _make_button(btns, "Сохранить", self._save, accent=True).pack(side="right")
+
+        _apply_widget_theme_recursive(self, theme)
+
+    def _check_hwid(self) -> None:
+        url = self.var_hwid_url.get().strip()
+        ok, msg = hwid_mod.verify_hwid_on_server(url, self.local_hwid)
+        self.log_fn(msg, "success" if ok else "error")
+        if ok:
+            messagebox.showinfo("HWID", msg, parent=self)
+        else:
+            messagebox.showerror("HWID", msg, parent=self)
+
+    def _save(self) -> None:
+        settings = self.store.get_settings()
+        settings["telegram_token"] = self.var_tg_token.get().strip()
+        settings["telegram_chat_id"] = self.var_tg_chat.get().strip()
+        settings["hwid_check_url"] = self.var_hwid_url.get().strip()
+        self.store.save_settings(settings)
+        self.log_fn("Настройки сохранены", "info")
+        self.destroy()
+
+
+class ActionCard(tk.Frame):
+    """Карточка одного действия внутри редактора команды с динамическими полями переменных."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        index: int,
+        app_names: list[str],
+        webhook_names: list[str],
+        initial_data: dict[str, Any] | None,
+        on_select: Callable[["ActionCard"], None],
+        theme: dict[str, str],
+    ) -> None:
+        super().__init__(parent, bd=1, relief="solid", padx=10, pady=8)
+        self._pulse_panel = True
+        self.app_names = app_names
+        self.webhook_names = webhook_names
+        self.on_select = on_select
+        self.theme = theme
+
+        data = initial_data or {}
+        action_type = data.get("type", "app")
+        self.var_type = tk.StringVar(value=ACTION_TYPE_TO_LABEL.get(action_type, "Приложение из списка"))
+        self.var_target = tk.StringVar(value=data.get("target", ""))
+        self.var_template = tk.StringVar(value=data.get("template", ""))
+        self.var_values: dict[str, tk.StringVar] = {
+            k: tk.StringVar(value=str(v)) for k, v in (data.get("variables") or {}).items()
+        }
+
+        self.columnconfigure(1, weight=1)
+
+        # Заголовок карточки
+        self.lbl_title = tk.Label(self, text=f"Действие #{index + 1}", font=FONT_BOLD)
+        self.lbl_title._pulse_panel = True  # type: ignore[attr-defined]
+        self.lbl_title.grid(row=0, column=0, sticky="w", pady=(0, 4))
+
+        self.cmb_type = ttk.Combobox(
+            self,
+            textvariable=self.var_type,
+            values=list(ACTION_TYPE_TO_LABEL.values()),
+            state="readonly",
+        )
+        self.cmb_type.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=(0, 4))
+        self.cmb_type.bind("<<ComboboxSelected>>", lambda _e: self._rebuild_target_widget())
+
+        # Строка цели
+        self.lbl_target = tk.Label(self, text="Цель:")
+        self.lbl_target._pulse_panel = True  # type: ignore[attr-defined]
+        self.lbl_target.grid(row=1, column=0, sticky="w", pady=3)
+
+        self.target_holder = tk.Frame(self)
+        self.target_holder._pulse_panel = True  # type: ignore[attr-defined]
+        self.target_holder.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=3)
+        self.target_holder.columnconfigure(0, weight=1)
+
+        # Строка шаблона
+        lbl_tpl = tk.Label(self, text="Шаблон:")
+        lbl_tpl._pulse_panel = True  # type: ignore[attr-defined]
+        lbl_tpl.grid(row=2, column=0, sticky="w", pady=3)
+
+        self.ent_template = tk.Entry(self, textvariable=self.var_template)
+        self.ent_template.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=3)
+
+        # Контейнер переменных (ТОЛЬКО для этого действия)
+        self.vars_frame = tk.Frame(self)
+        self.vars_frame._pulse_panel = True  # type: ignore[attr-defined]
+        self.vars_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.vars_frame.columnconfigure(1, weight=1)
+
+        self.var_template.trace_add("write", lambda *_: self._refresh_variables())
+        self.var_target.trace_add("write", lambda *_: self._refresh_variables())
+
+        self.bind("<Button-1>", lambda _e: self.on_select(self))
+        self.lbl_title.bind("<Button-1>", lambda _e: self.on_select(self))
+
+        self._rebuild_target_widget()
+        self._refresh_variables()
+
+    def set_index(self, index: int) -> None:
+        self.lbl_title.configure(text=f"Действие #{index + 1}")
+
+    def set_selected(self, selected: bool) -> None:
+        color = self.theme["accent"] if selected else self.theme["border"]
+        self.configure(highlightbackground=color, highlightcolor=color, highlightthickness=2 if selected else 1)
+
+    def _rebuild_target_widget(self) -> None:
+        for child in self.target_holder.winfo_children():
+            child.destroy()
+
+        atype = LABEL_TO_ACTION_TYPE.get(self.var_type.get(), "app")
+        if atype == "app":
+            self.lbl_target.configure(text="Приложение:")
+            cmb = ttk.Combobox(self.target_holder, textvariable=self.var_target, values=self.app_names)
+            cmb.grid(row=0, column=0, sticky="ew")
+        elif atype == "url":
+            self.lbl_target.configure(text="URL:")
+            ent = tk.Entry(self.target_holder, textvariable=self.var_target)
+            ent.grid(row=0, column=0, sticky="ew")
+        elif atype == "script":
+            self.lbl_target.configure(text="Файл скрипта:")
+            ent = tk.Entry(self.target_holder, textvariable=self.var_target)
+            ent.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+            _make_button(self.target_holder, "Обзор", self._browse_script).grid(row=0, column=1)
+        elif atype == "webhook":
+            self.lbl_target.configure(text="Вебхук:")
+            cmb = ttk.Combobox(self.target_holder, textvariable=self.var_target, values=self.webhook_names)
+            cmb.grid(row=0, column=0, sticky="ew")
+
+        _apply_widget_theme_recursive(self.target_holder, self.theme)
+
+    def _browse_script(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self.winfo_toplevel(),
+            title="Выбор скрипта",
+            filetypes=[("Скрипты", "*.py;*.bat;*.cmd;*.ps1"), ("Все файлы", "*.*")],
+        )
+        if path:
+            self.var_target.set(path)
+
+    def _refresh_variables(self) -> None:
+        source_text = self.var_template.get().strip() or self.var_target.get().strip()
+        var_names = extract_variables(source_text)
+
+        for child in self.vars_frame.winfo_children():
+            child.destroy()
+
+        if not var_names:
+            return
+
+        for row_idx, name in enumerate(var_names):
+            if name not in self.var_values:
+                self.var_values[name] = tk.StringVar()
+            lbl = tk.Label(self.vars_frame, text=f"{name}:")
+            lbl._pulse_panel = True  # type: ignore[attr-defined]
+            lbl._pulse_muted = True  # type: ignore[attr-defined]
+            lbl.grid(row=row_idx, column=0, sticky="w", pady=2, padx=(12, 6))
+            ent = tk.Entry(self.vars_frame, textvariable=self.var_values[name])
+            ent.grid(row=row_idx, column=1, sticky="ew", pady=2)
+
+        _apply_widget_theme_recursive(self.vars_frame, self.theme)
+
+    def to_dict(self) -> dict[str, Any]:
+        atype = LABEL_TO_ACTION_TYPE.get(self.var_type.get(), "app")
+        template = self.var_template.get().strip()
+        target = self.var_target.get().strip()
+        source_text = template or target
+        used_vars = extract_variables(source_text)
+        variables = {name: self.var_values[name].get() for name in used_vars if name in self.var_values}
+        return {
+            "type": atype,
+            "target": target,
+            "template": template,
+            "variables": variables,
+        }
+
+
+class CommandDialog(tk.Toplevel):
+    """Окно создания и редактирования команды (действия + дерево триггеров)."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        store: DataStore,
+        theme: dict[str, str],
+        command_data: dict[str, Any] | None = None,
+        on_save: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.store = store
+        self.theme = theme
+        self.on_save = on_save
+        self.title("Редактировать команду" if command_data else "Новая команда")
+        self.geometry("860x680")
+        self.minsize(560, 480)
+        self.transient(parent)
+        self.grab_set()
+
+        data = command_data or {}
+        self.var_name = tk.StringVar(value=data.get("name", ""))
+        self.var_mode = tk.StringVar(value=data.get("execution_mode", "sequential"))
+
+        self.action_cards: list[ActionCard] = []
+        self.selected_card: ActionCard | None = None
+        self.triggers: list[dict[str, str]] = [dict(t) for t in data.get("triggers", [])]
+
+        self._build_ui(data)
+        _apply_widget_theme_recursive(self, self.theme)
+        for card in self.action_cards:
+            card.set_selected(card is self.selected_card)
+
+    def _build_ui(self, data: dict[str, Any]) -> None:
+        # Общий прокручиваемый контейнер для адаптивности под узкие/низкие экраны
+        outer = tk.Frame(self)
+        outer.pack(fill="both", expand=True)
+
+        canvas = tk.Canvas(outer)
+        scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        self.scroll_body = tk.Frame(canvas, padx=14, pady=12)
+
+        self.scroll_body.bind(
+            "<Configure>",
+            lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas_window = canvas.create_window((0, 0), window=self.scroll_body, anchor="nw")
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfigure(canvas_window, width=e.width),
+        )
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        body = self.scroll_body
+        body.columnconfigure(1, weight=1)
+
+        # Название и режим
+        tk.Label(body, text="Название:", font=FONT_BOLD).grid(row=0, column=0, sticky="w", pady=4)
+        tk.Entry(body, textvariable=self.var_name).grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        mode_row = tk.Frame(body)
+        mode_row.grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 10))
+        tk.Label(mode_row, text="Выполнение:").pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(mode_row, text="Последовательно", value="sequential", variable=self.var_mode).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(mode_row, text="Параллельно", value="parallel", variable=self.var_mode).pack(side="left")
+
+        # Блок Действия
+        act_header = tk.Frame(body)
+        act_header.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 4))
+        tk.Label(act_header, text="Действия", font=FONT_BOLD).pack(side="left")
+        _make_button(act_header, "Удалить действие", self._remove_selected_action).pack(side="right", padx=(6, 0))
+        _make_button(act_header, "Добавить действие", self._add_action, accent=True).pack(side="right")
+
+        self.actions_container = tk.Frame(body)
+        self.actions_container.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        self.actions_container.columnconfigure(0, weight=1)
+
+        for act in data.get("actions", []):
+            self._add_action(act)
+        if not self.action_cards:
+            self._add_action()
+
+        # Блок Условия (триггеры)
+        trig_header = tk.Frame(body)
+        trig_header.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 4))
+        tk.Label(trig_header, text="Условия (триггеры)", font=FONT_BOLD).pack(side="left")
+
+        trig_grid = tk.Frame(body)
+        trig_grid.grid(row=5, column=0, columnspan=2, sticky="ew")
+        trig_grid.columnconfigure(0, weight=1)
+        trig_grid.columnconfigure(1, weight=1)
+
+        # Дерево категорий и подпунктов
+        tree_frame = tk.Frame(trig_grid)
+        tree_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self.trig_tree = ttk.Treeview(tree_frame, show="tree", height=10)
+        tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.trig_tree.yview)
+        self.trig_tree.configure(yscrollcommand=tree_scroll.set)
+        self.trig_tree.pack(side="left", fill="both", expand=True)
+        tree_scroll.pack(side="right", fill="y")
+
+        for category, subitems in TRIGGER_TREE.items():
+            cat_id = self.trig_tree.insert("", "end", text=category, open=True)
+            for sub in subitems:
+                self.trig_tree.insert(cat_id, "end", text=sub, values=(category, sub))
+
+        self.trig_tree.bind("<<TreeviewSelect>>", lambda _e: self._on_tree_select())
+
+        # Правая панель: X и Y + кнопки
+        xy_frame = tk.Frame(trig_grid, padx=10, pady=8)
+        xy_frame._pulse_panel = True  # type: ignore[attr-defined]
+        xy_frame.grid(row=0, column=1, sticky="nsew")
+        xy_frame.columnconfigure(0, weight=1)
+
+        self.lbl_x = tk.Label(xy_frame, text="Цель X:")
+        self.lbl_x._pulse_panel = True  # type: ignore[attr-defined]
+        self.lbl_x.grid(row=0, column=0, sticky="w", pady=(0, 2))
+        self.var_x = tk.StringVar()
+        tk.Entry(xy_frame, textvariable=self.var_x).grid(row=1, column=0, sticky="ew", pady=(0, 8))
+
+        self.lbl_y = tk.Label(xy_frame, text="Цель Y:")
+        self.lbl_y._pulse_panel = True  # type: ignore[attr-defined]
+        self.lbl_y.grid(row=2, column=0, sticky="w", pady=(0, 2))
+        self.var_y = tk.StringVar()
+        y_row = tk.Frame(xy_frame)
+        y_row._pulse_panel = True  # type: ignore[attr-defined]
+        y_row.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        y_row.columnconfigure(0, weight=1)
+        tk.Entry(y_row, textvariable=self.var_y).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        _make_button(y_row, "Файл", self._browse_y).grid(row=0, column=1)
+
+        trig_btns = tk.Frame(xy_frame)
+        trig_btns._pulse_panel = True  # type: ignore[attr-defined]
+        trig_btns.grid(row=4, column=0, sticky="ew")
+        _make_button(trig_btns, "Добавить условие", self._add_trigger, accent=True).pack(side="left")
+        _make_button(trig_btns, "Удалить условие", self._remove_trigger).pack(side="left", padx=(8, 0))
+
+        # Таблица добавленных условий
+        added_frame = tk.Frame(body)
+        added_frame.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 10))
+        self.added_tree = ttk.Treeview(
+            added_frame,
+            columns=("category", "subitem", "x", "y"),
+            show="headings",
+            height=4,
+        )
+        self.added_tree.heading("category", text="Категория")
+        self.added_tree.heading("subitem", text="Условие")
+        self.added_tree.heading("x", text="X")
+        self.added_tree.heading("y", text="Y")
+        self.added_tree.column("category", width=150)
+        self.added_tree.column("subitem", width=220)
+        self.added_tree.column("x", width=140)
+        self.added_tree.column("y", width=160)
+        self.added_tree.pack(fill="x", expand=True)
+        self._refresh_added_triggers()
+
+        # Нижние кнопки сохранения
+        footer = tk.Frame(body)
+        footer.grid(row=7, column=0, columnspan=2, sticky="e", pady=(6, 4))
+        _make_button(footer, "Отмена", self.destroy).pack(side="right", padx=(8, 0))
+        _make_button(footer, "Сохранить", self._save, accent=True).pack(side="right")
+
+    def _add_action(self, initial_data: dict[str, Any] | None = None) -> None:
+        app_names = [a.get("name", "") for a in self.store.get_apps() if a.get("name")]
+        wh_names = [w.get("name", "") for w in self.store.get_webhooks() if w.get("name")]
+        card = ActionCard(
+            self.actions_container,
+            index=len(self.action_cards),
+            app_names=app_names,
+            webhook_names=wh_names,
+            initial_data=initial_data,
+            on_select=self._select_card,
+            theme=self.theme,
+        )
+        card.grid(row=len(self.action_cards), column=0, sticky="ew", pady=4)
+        self.action_cards.append(card)
+        self._select_card(card)
+        _apply_widget_theme_recursive(card, self.theme)
+        card.set_selected(True)
+
+    def _select_card(self, card: ActionCard) -> None:
+        self.selected_card = card
+        for c in self.action_cards:
+            c.set_selected(c is card)
+
+    def _remove_selected_action(self) -> None:
+        if not self.action_cards:
+            return
+        target = self.selected_card or self.action_cards[-1]
+        idx = self.action_cards.index(target)
+        target.destroy()
+        self.action_cards.pop(idx)
+        for i, c in enumerate(self.action_cards):
+            c.set_index(i)
+            c.grid_configure(row=i)
+        self.selected_card = self.action_cards[min(idx, len(self.action_cards) - 1)] if self.action_cards else None
+        if self.selected_card:
+            self.selected_card.set_selected(True)
+
+    def _on_tree_select(self) -> None:
+        sel = self.trig_tree.selection()
+        if not sel:
+            return
+        parent = self.trig_tree.parent(sel[0])
+        if not parent:
+            return
+        subitem = self.trig_tree.item(sel[0], "text")
+        hx, hy = _trigger_hints(subitem)
+        self.lbl_x.configure(text=hx)
+        self.lbl_y.configure(text=hy)
+
+    def _browse_y(self) -> None:
+        path = filedialog.askopenfilename(parent=self, title="Выбор файла для Y")
+        if path:
+            self.var_y.set(path)
+
+    def _add_trigger(self) -> None:
+        sel = self.trig_tree.selection()
+        if not sel or not self.trig_tree.parent(sel[0]):
+            messagebox.showwarning("Pulse", "Выберите подпункт условия в дереве.", parent=self)
+            return
+        parent_id = self.trig_tree.parent(sel[0])
+        category = self.trig_tree.item(parent_id, "text")
+        subitem = self.trig_tree.item(sel[0], "text")
+        x_val = self.var_x.get().strip()
+        y_val = self.var_y.get().strip()
+
+        self.triggers.append({"category": category, "subitem": subitem, "x": x_val, "y": y_val})
+        self._refresh_added_triggers()
+        self.var_x.set("")
+        self.var_y.set("")
+
+    def _remove_trigger(self) -> None:
+        sel = self.added_tree.selection()
+        if not sel:
+            return
+        idx = self.added_tree.index(sel[0])
+        if 0 <= idx < len(self.triggers):
+            self.triggers.pop(idx)
+            self._refresh_added_triggers()
+
+    def _refresh_added_triggers(self) -> None:
+        for item in self.added_tree.get_children():
+            self.added_tree.delete(item)
+        for trig in self.triggers:
+            self.added_tree.insert(
+                "",
+                "end",
+                values=(trig.get("category", ""), trig.get("subitem", ""), trig.get("x", ""), trig.get("y", "")),
+            )
+
+    def _save(self) -> None:
+        name = self.var_name.get().strip()
+        if not name:
+            messagebox.showwarning("Pulse", "Укажите название команды.", parent=self)
+            return
+        actions = [c.to_dict() for c in self.action_cards]
+        cmd = {
+            "name": name,
+            "execution_mode": self.var_mode.get(),
+            "actions": actions,
+            "triggers": self.triggers,
+        }
+        if self.on_save:
+            self.on_save(cmd)
+        self.destroy()
+
+
+class PulseApp:
+    """Главное окно приложения Pulse — PC Command Center."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("Pulse — PC Command Center")
+        self.root.geometry("940x620")
+        self.root.minsize(560, 440)
+
+        self.store = DataStore()
+        self.settings = self.store.get_settings()
+        self.current_theme_name = self.settings.get("theme", "dark")
+        if self.current_theme_name not in THEMES:
+            self.current_theme_name = "dark"
+
+        self.style = ttk.Style(self.root)
+        self.executor = CommandExecutor(self.store, log_fn=self.log)
+        self.monitor = TriggerMonitor(self.store, self.executor, notify_fn=self._on_monitor_notify)
+        self.server = PulseServer(
+            self.store,
+            self.executor,
+            port=int(self.settings.get("server_port", 5000)),
+            on_webhooks_changed=lambda: self.root.after(0, self.refresh_webhooks),
+        )
+
+        self._build_ui()
+        self.apply_theme(self.current_theme_name, save=False)
+
+        self.refresh_apps()
+        self.refresh_commands()
+        self.refresh_webhooks()
+
+        ok_srv, msg_srv = self.server.start()
+        self.log(msg_srv, "success" if ok_srv else "error")
+        self.monitor.start()
+        self.log("Мониторинг триггеров запущен", "info")
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _build_ui(self) -> None:
+        # Верхняя панель
+        self.header = tk.Frame(self.root, padx=14, pady=10)
+        self.header._pulse_panel = True  # type: ignore[attr-defined]
+        self.header.pack(fill="x")
+
+        title_lbl = tk.Label(self.header, text="Pulse", font=FONT_TITLE)
+        title_lbl._pulse_panel = True  # type: ignore[attr-defined]
+        title_lbl._pulse_accent = True  # type: ignore[attr-defined]
+        title_lbl.pack(side="left")
+
+        sub_lbl = tk.Label(self.header, text="PC Command Center", font=FONT_UI)
+        sub_lbl._pulse_panel = True  # type: ignore[attr-defined]
+        sub_lbl._pulse_muted = True  # type: ignore[attr-defined]
+        sub_lbl.pack(side="left", padx=(8, 0))
+
+        self.btn_theme = _make_button(self.header, "Тема", self.toggle_theme)
+        self.btn_theme.pack(side="right")
+
+        _make_button(self.header, "Настройки", self._open_settings).pack(side="right", padx=(0, 8))
+
+        self.btn_autostart = _make_button(self.header, "", self._toggle_autostart)
+        self.btn_autostart.pack(side="right", padx=(0, 8))
+        self._update_autostart_button()
+
+        # Вкладки
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=12, pady=(8, 6))
+
+        self.tab_commands = ttk.Frame(self.notebook, padding=10)
+        self.tab_apps = ttk.Frame(self.notebook, padding=10)
+        self.tab_webhooks = ttk.Frame(self.notebook, padding=10)
+
+        self.notebook.add(self.tab_commands, text="Команды")
+        self.notebook.add(self.tab_apps, text="Приложения")
+        self.notebook.add(self.tab_webhooks, text="Вебхуки")
+
+        self._build_commands_tab()
+        self._build_apps_tab()
+        self._build_webhooks_tab()
+
+        # Нижняя панель лога
+        log_frame = tk.Frame(self.root, padx=12, pady=8)
+        log_frame.pack(fill="x")
+
+        log_top = tk.Frame(log_frame)
+        log_top.pack(fill="x", pady=(0, 4))
+        tk.Label(log_top, text="Журнал событий", font=FONT_BOLD).pack(side="left")
+        _make_button(log_top, "Очистить", self._clear_log).pack(side="right")
+
+        log_box = tk.Frame(log_frame)
+        log_box.pack(fill="x")
+        self.txt_log = tk.Text(log_box, height=6, font=FONT_MONO, state="disabled", wrap="word")
+        log_scroll = ttk.Scrollbar(log_box, orient="vertical", command=self.txt_log.yview)
+        self.txt_log.configure(yscrollcommand=log_scroll.set)
+        self.txt_log.pack(side="left", fill="x", expand=True)
+        log_scroll.pack(side="right", fill="y")
+
+    def _build_commands_tab(self) -> None:
+        bar = tk.Frame(self.tab_commands)
+        bar.pack(fill="x", pady=(0, 8))
+        _make_button(bar, "Добавить команду", self._add_command, accent=True).pack(side="left")
+        _make_button(bar, "Редактировать", self._edit_command).pack(side="left", padx=(8, 0))
+        _make_button(bar, "Удалить", self._delete_command).pack(side="left", padx=(8, 0))
+        _make_button(bar, "Тест", self._test_command).pack(side="right")
+
+        tbl_frame = tk.Frame(self.tab_commands)
+        tbl_frame.pack(fill="both", expand=True)
+        self.cmd_tree = ttk.Treeview(
+            tbl_frame,
+            columns=("name", "summary"),
+            show="headings",
+        )
+        self.cmd_tree.heading("name", text="Название")
+        self.cmd_tree.heading("summary", text="Действия и условия")
+        self.cmd_tree.column("name", width=220)
+        self.cmd_tree.column("summary", width=560)
+        scroll = ttk.Scrollbar(tbl_frame, orient="vertical", command=self.cmd_tree.yview)
+        self.cmd_tree.configure(yscrollcommand=scroll.set)
+        self.cmd_tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.cmd_tree.bind("<Double-1>", lambda _e: self._edit_command())
+
+    def _build_apps_tab(self) -> None:
+        bar = tk.Frame(self.tab_apps)
+        bar.pack(fill="x", pady=(0, 8))
+        _make_button(bar, "Добавить приложение", self._add_app, accent=True).pack(side="left")
+        _make_button(bar, "Удалить", self._delete_app).pack(side="left", padx=(8, 0))
+        _make_button(bar, "Тест", self._test_app).pack(side="right")
+
+        tbl_frame = tk.Frame(self.tab_apps)
+        tbl_frame.pack(fill="both", expand=True)
+        self.app_tree = ttk.Treeview(
+            tbl_frame,
+            columns=("name", "path", "type"),
+            show="headings",
+        )
+        self.app_tree.heading("name", text="Название")
+        self.app_tree.heading("path", text="Путь к .exe")
+        self.app_tree.heading("type", text="Тип")
+        self.app_tree.column("name", width=180)
+        self.app_tree.column("path", width=470)
+        self.app_tree.column("type", width=120)
+        scroll = ttk.Scrollbar(tbl_frame, orient="vertical", command=self.app_tree.yview)
+        self.app_tree.configure(yscrollcommand=scroll.set)
+        self.app_tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+    def _build_webhooks_tab(self) -> None:
+        bar = tk.Frame(self.tab_webhooks)
+        bar.pack(fill="x", pady=(0, 8))
+        _make_button(bar, "Добавить", self._add_webhook, accent=True).pack(side="left")
+        _make_button(bar, "Удалить", self._delete_webhook).pack(side="left", padx=(8, 0))
+        _make_button(bar, "Тест", self._test_webhook).pack(side="right")
+
+        tbl_frame = tk.Frame(self.tab_webhooks)
+        tbl_frame.pack(fill="both", expand=True)
+        self.wh_tree = ttk.Treeview(
+            tbl_frame,
+            columns=("name", "url", "method", "command"),
+            show="headings",
+        )
+        self.wh_tree.heading("name", text="Название")
+        self.wh_tree.heading("url", text="URL")
+        self.wh_tree.heading("method", text="Метод")
+        self.wh_tree.heading("command", text="Команда")
+        self.wh_tree.column("name", width=160)
+        self.wh_tree.column("url", width=360)
+        self.wh_tree.column("method", width=80)
+        self.wh_tree.column("command", width=160)
+        scroll = ttk.Scrollbar(tbl_frame, orient="vertical", command=self.wh_tree.yview)
+        self.wh_tree.configure(yscrollcommand=scroll.set)
+        self.wh_tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+    # --- Темы ---
+    def apply_theme(self, theme_name: str, save: bool = True) -> None:
+        if theme_name not in THEMES:
+            theme_name = "dark"
+        self.current_theme_name = theme_name
+        t = THEMES[theme_name]
+
+        _configure_ttk_styles(self.style, t)
+        _apply_widget_theme_recursive(self.root, t)
+
+        self.txt_log.tag_configure("info", foreground=t["fg"])
+        self.txt_log.tag_configure("success", foreground=t["success"])
+        self.txt_log.tag_configure("error", foreground=t["error"])
+
+        label = "Тема: Тёмная" if theme_name == "dark" else "Тема: Светлая"
+        self.btn_theme.configure(text=label)
+
+        self._icon = _create_pulse_icon(t["accent"], t["bg"])
+        self.root.iconphoto(True, self._icon)
+
+        if save:
+            settings = self.store.get_settings()
+            settings["theme"] = theme_name
+            self.store.save_settings(settings)
+
+    def toggle_theme(self) -> None:
+        next_theme = "light" if self.current_theme_name == "dark" else "dark"
+        self.apply_theme(next_theme, save=True)
+
+    # --- Логирование ---
+    def log(self, message: str, level: str = "info") -> None:
+        def _append() -> None:
+            ts = datetime.now().strftime("%H:%M:%S")
+            tag = level if level in ("info", "success", "error") else "info"
+            self.txt_log.configure(state="normal")
+            self.txt_log.insert("end", f"[{ts}] {message}\n", tag)
+            self.txt_log.see("end")
+            self.txt_log.configure(state="disabled")
+
+        if self.root:
+            try:
+                self.root.after(0, _append)
+            except tk.TclError:
+                pass
+
+    def _clear_log(self) -> None:
+        self.txt_log.configure(state="normal")
+        self.txt_log.delete("1.0", "end")
+        self.txt_log.configure(state="disabled")
+
+    def _on_monitor_notify(self, title: str, message: str) -> None:
+        self.root.after(0, lambda: messagebox.showinfo(f"Pulse — {title}", message, parent=self.root))
+
+    # --- Автозагрузка и настройки ---
+    def _update_autostart_button(self) -> None:
+        enabled = autostart.is_autostart_enabled()
+        self.btn_autostart.configure(
+            text="Убрать из автозагрузки" if enabled else "Добавить в автозагрузку"
+        )
+
+    def _toggle_autostart(self) -> None:
+        ok, _state, msg = autostart.toggle_autostart()
+        self.log(msg, "success" if ok else "error")
+        self._update_autostart_button()
+
+    def _open_settings(self) -> None:
+        SettingsDialog(self.root, self.store, THEMES[self.current_theme_name], self.log)
+
+    # --- Приложения ---
+    def refresh_apps(self) -> None:
+        for item in self.app_tree.get_children():
+            self.app_tree.delete(item)
+        for app in self.store.get_apps():
+            self.app_tree.insert(
+                "",
+                "end",
+                values=(app.get("name", ""), app.get("path", ""), app.get("app_type", "Программа")),
+            )
+
+    def _add_app(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Выбор приложения",
+            filetypes=[("Исполняемые файлы", "*.exe;*.lnk;*.url"), ("Все файлы", "*.*")],
+        )
+        if not path:
+            return
+
+        def on_save(app_data: dict[str, str]) -> None:
+            apps = self.store.get_apps()
+            apps = [a for a in apps if a.get("name", "").lower() != app_data["name"].lower()]
+            apps.append(app_data)
+            self.store.save_apps(apps)
+            self.refresh_apps()
+            self.log(f"Добавлено приложение \"{app_data['name']}\" ({app_data['app_type']})", "success")
+
+        AppDialog(self.root, THEMES[self.current_theme_name], initial_path=path, on_save=on_save)
+
+    def _delete_app(self) -> None:
+        sel = self.app_tree.selection()
+        if not sel:
+            return
+        name = self.app_tree.item(sel[0], "values")[0]
+        apps = [a for a in self.store.get_apps() if a.get("name") != name]
+        self.store.save_apps(apps)
+        self.refresh_apps()
+        self.log(f"Удалено приложение \"{name}\"", "info")
+
+    def _test_app(self) -> None:
+        sel = self.app_tree.selection()
+        if not sel:
+            self.log("Выберите приложение для теста", "error")
+            return
+        name, path, _ = self.app_tree.item(sel[0], "values")
+        ok, msg = launch_target(path)
+        self.log(f"Тест \"{name}\": {msg}", "success" if ok else "error")
+
+    # --- Команды ---
+    def refresh_commands(self) -> None:
+        for item in self.cmd_tree.get_children():
+            self.cmd_tree.delete(item)
+        for cmd in self.store.get_commands():
+            acts = cmd.get("actions", [])
+            trigs = cmd.get("triggers", [])
+            mode_lbl = "паралл." if cmd.get("execution_mode") == "parallel" else "посл."
+            act_preview = ", ".join(
+                a.get("target") or a.get("template") or a.get("type", "") for a in acts[:3]
+            )
+            if len(acts) > 3:
+                act_preview += "…"
+            summary = f"{len(acts)} действ. ({mode_lbl}), {len(trigs)} усл."
+            if act_preview:
+                summary += f" — {act_preview}"
+            self.cmd_tree.insert("", "end", values=(cmd.get("name", ""), summary))
+
+    def _add_command(self) -> None:
+        def on_save(cmd_data: dict[str, Any]) -> None:
+            cmds = self.store.get_commands()
+            cmds = [c for c in cmds if c.get("name", "").lower() != cmd_data["name"].lower()]
+            cmds.append(cmd_data)
+            self.store.save_commands(cmds)
+            self.refresh_commands()
+            self.log(f"Сохранена команда \"{cmd_data['name']}\"", "success")
+
+        CommandDialog(self.root, self.store, THEMES[self.current_theme_name], on_save=on_save)
+
+    def _edit_command(self) -> None:
+        sel = self.cmd_tree.selection()
+        if not sel:
+            return
+        old_name = self.cmd_tree.item(sel[0], "values")[0]
+        cmd = self.store.get_command_by_name(old_name)
+        if not cmd:
+            return
+
+        def on_save(cmd_data: dict[str, Any]) -> None:
+            cmds = self.store.get_commands()
+            new_cmds = []
+            replaced = False
+            for c in cmds:
+                if c.get("name", "").lower() == old_name.lower():
+                    new_cmds.append(cmd_data)
+                    replaced = True
+                elif c.get("name", "").lower() != cmd_data["name"].lower():
+                    new_cmds.append(c)
+            if not replaced:
+                new_cmds.append(cmd_data)
+            self.store.save_commands(new_cmds)
+            self.refresh_commands()
+            self.log(f"Обновлена команда \"{cmd_data['name']}\"", "success")
+
+        CommandDialog(self.root, self.store, THEMES[self.current_theme_name], command_data=cmd, on_save=on_save)
+
+    def _delete_command(self) -> None:
+        sel = self.cmd_tree.selection()
+        if not sel:
+            return
+        name = self.cmd_tree.item(sel[0], "values")[0]
+        cmds = [c for c in self.store.get_commands() if c.get("name") != name]
+        self.store.save_commands(cmds)
+        self.refresh_commands()
+        self.log(f"Удалена команда \"{name}\"", "info")
+
+    def _test_command(self) -> None:
+        sel = self.cmd_tree.selection()
+        if not sel:
+            self.log("Выберите команду для теста", "error")
+            return
+        name = self.cmd_tree.item(sel[0], "values")[0]
+        import threading
+
+        threading.Thread(target=self.executor.execute_command, args=(name,), daemon=True).start()
+
+    # --- Вебхуки ---
+    def refresh_webhooks(self) -> None:
+        for item in self.wh_tree.get_children():
+            self.wh_tree.delete(item)
+        for wh in self.store.get_webhooks():
+            self.wh_tree.insert(
+                "",
+                "end",
+                values=(
+                    wh.get("name", ""),
+                    wh.get("url", ""),
+                    wh.get("method", "POST"),
+                    wh.get("command", ""),
+                ),
+            )
+
+    def _add_webhook(self) -> None:
+        cmd_names = [c.get("name", "") for c in self.store.get_commands() if c.get("name")]
+
+        def on_save(wh_data: dict[str, Any]) -> None:
+            self.store.upsert_webhook(wh_data)
+            self.refresh_webhooks()
+            self.log(f"Добавлен вебхук \"{wh_data['name']}\"", "success")
+
+        WebhookDialog(self.root, THEMES[self.current_theme_name], commands=cmd_names, on_save=on_save)
+
+    def _delete_webhook(self) -> None:
+        sel = self.wh_tree.selection()
+        if not sel:
+            return
+        name = self.wh_tree.item(sel[0], "values")[0]
+        self.store.delete_webhook(name)
+        self.refresh_webhooks()
+        self.log(f"Удалён вебхук \"{name}\"", "info")
+
+    def _test_webhook(self) -> None:
+        sel = self.wh_tree.selection()
+        if not sel:
+            self.log("Выберите вебхук для теста", "error")
+            return
+        name = self.wh_tree.item(sel[0], "values")[0]
+        import threading
+
+        def _run() -> None:
+            ok, msg = self.executor.execute_webhook(name)
+            self.log(msg, "success" if ok else "error")
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_close(self) -> None:
+        self.monitor.stop()
+        self.server.stop()
+        self.root.destroy()
