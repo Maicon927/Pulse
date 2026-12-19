@@ -724,59 +724,42 @@ class SettingsDialog(tk.Toplevel):
         self.grab_set()
 
         settings = store.get_settings()
-        self.var_tg_token = tk.StringVar(value=settings.get("telegram_token", ""))
         self.var_tg_chat = tk.StringVar(value=settings.get("telegram_chat_id", ""))
-        self.var_render_url = tk.StringVar(value=settings.get("render_url", ""))
-        self.var_hwid_url = tk.StringVar(value=settings.get("hwid_check_url", ""))
         self.local_hwid = hwid_mod.get_hwid() or "не определён"
+        self.title("Настройки Pulse")
+        self.minsize(460, 190)
 
-        frame = tk.Frame(self, padx=16, pady=14)
+        frame = tk.Frame(self, padx=16, pady=16)
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(1, weight=1)
 
-        tk.Label(frame, text="Telegram Bot Token:").grid(row=0, column=0, sticky="w", pady=4)
-        tk.Entry(frame, textvariable=self.var_tg_token).grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+        tk.Label(frame, text="Telegram Chat ID:").grid(row=0, column=0, sticky="w", pady=6)
+        tk.Entry(frame, textvariable=self.var_tg_chat).grid(row=0, column=1, sticky="ew", pady=6, padx=(8, 0))
 
-        tk.Label(frame, text="Telegram Chat ID:").grid(row=1, column=0, sticky="w", pady=4)
-        tk.Entry(frame, textvariable=self.var_tg_chat).grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
-
-        tk.Label(frame, text="URL облачного бота (Render):").grid(row=2, column=0, sticky="w", pady=4)
-        tk.Entry(frame, textvariable=self.var_render_url).grid(row=2, column=1, sticky="ew", pady=4, padx=(8, 0))
-
-        tk.Label(frame, text="URL проверки HWID:").grid(row=3, column=0, sticky="w", pady=4)
-        tk.Entry(frame, textvariable=self.var_hwid_url).grid(row=3, column=1, sticky="ew", pady=4, padx=(8, 0))
-
-        tk.Label(frame, text="Локальный HWID:").grid(row=4, column=0, sticky="w", pady=4)
+        tk.Label(frame, text="Локальный HWID:").grid(row=1, column=0, sticky="w", pady=6)
         hwid_box = tk.Frame(frame)
-        hwid_box.grid(row=4, column=1, sticky="ew", pady=4, padx=(8, 0))
+        hwid_box.grid(row=1, column=1, sticky="ew", pady=6, padx=(8, 0))
         hwid_entry = tk.Entry(hwid_box)
         hwid_entry.insert(0, self.local_hwid)
         hwid_entry.configure(state="readonly")
         hwid_entry.pack(side="left", fill="x", expand=True)
-        _make_button(hwid_box, "Проверить", self._check_hwid).pack(side="left", padx=(6, 0))
+        _make_button(hwid_box, "Копировать", self._copy_hwid, radius=6, padx=12, pady=4).pack(side="left", padx=(6, 0))
 
         btns = tk.Frame(frame)
-        btns.grid(row=5, column=0, columnspan=2, sticky="e", pady=(14, 0))
-        _make_button(btns, "Отмена", self.destroy).pack(side="right", padx=(8, 0))
-        _make_button(btns, "Сохранить", self._save, accent=True).pack(side="right")
+        btns.grid(row=2, column=0, columnspan=2, sticky="e", pady=(16, 0))
+        _make_button(btns, "Отмена", self.destroy, radius=7).pack(side="right", padx=(8, 0))
+        _make_button(btns, "Сохранить", self._save, accent=True, radius=9).pack(side="right")
 
         _apply_widget_theme_recursive(self, theme)
 
-    def _check_hwid(self) -> None:
-        url = self.var_hwid_url.get().strip()
-        ok, msg = hwid_mod.verify_hwid_on_server(url, self.local_hwid)
-        self.log_fn(msg, "success" if ok else "error")
-        if ok:
-            messagebox.showinfo("HWID", msg, parent=self)
-        else:
-            messagebox.showerror("HWID", msg, parent=self)
+    def _copy_hwid(self) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(self.local_hwid)
+        self.log_fn("HWID скопирован в буфер обмена", "info")
 
     def _save(self) -> None:
         settings = self.store.get_settings()
-        settings["telegram_token"] = self.var_tg_token.get().strip()
         settings["telegram_chat_id"] = self.var_tg_chat.get().strip()
-        settings["render_url"] = self.var_render_url.get().strip()
-        settings["hwid_check_url"] = self.var_hwid_url.get().strip()
         self.store.save_settings(settings)
         self.log_fn("Настройки сохранены", "info")
         if self.on_saved:
