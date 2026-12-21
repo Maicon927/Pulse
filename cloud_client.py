@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from typing import Any, Callable
@@ -10,7 +11,8 @@ import requests
 
 try:
     import certifi
-    _SSL_VERIFY: str | bool = certifi.where()
+    _ca_path = certifi.where()
+    _SSL_VERIFY: str | bool = _ca_path if os.path.isfile(_ca_path) else True
 except Exception:
     _SSL_VERIFY = True
 
@@ -37,9 +39,10 @@ class CloudRelayClient:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_synced_hash: str = ""
-        self._last_sub_check: float = 0.0
+        self._last_sub_check: float = -60.0
         self._last_telemetry_sent: float = 0.0
         self._last_net_error: str = ""
+        self._last_sub_state: tuple[bool, int | None] | None = None
         self.subscription_info: dict[str, Any] | None = None
 
     def _log(self, msg: str, level: str = "info") -> None:
@@ -60,6 +63,12 @@ class CloudRelayClient:
 
     def _emit_subscription(self, info: dict[str, Any]) -> None:
         self.subscription_info = info
+        state = (bool(info.get("active")), info.get("days_left"))
+        if state != self._last_sub_state:
+            self._last_sub_state = state
+            msg = str(info.get("message") or "")
+            if msg:
+                self._log(msg, "success" if state[0] else "error")
         if self.on_subscription_changed:
             try:
                 self.on_subscription_changed(info)
@@ -69,15 +78,15 @@ class CloudRelayClient:
     def check_subscription(self) -> dict[str, Any] | None:
         """Запрашивает статус подписки по HWID с сервера Render."""
         base_url = self._get_base_url()
-        hwid = hwid_mod.get_hwid()
+        hwid = hwid_mod.get_hwid().strip().lower()
         if not base_url or not hwid:
-            self._log(f"Не задан URL или HWID (URL={bool(base_url)}, HWID={bool(hwid)})", "warning")
+            self._log(f"Не задан URL или HWID (URL={bool(base_url)}, HWID={bool(hwid)})", "error")
             return None
         try:
             resp = requests.get(
                 f"{base_url}/api/subscription",
                 params={"hwid": hwid},
-                timeout=10.0,
+                timeout=20.0,
                 verify=_SSL_VERIFY,
             )
             if resp.status_code == 200:
@@ -85,7 +94,7 @@ class CloudRelayClient:
                 info = resp.json()
                 self._emit_subscription(info)
                 return info
-            self._log(f"Ошибка проверки подписки: HTTP {resp.status_code}", "warning")
+            self._log(f"Ошибка проверки подписки: HTTP {resp.status_code}", "error")
         except Exception as exc:
             self._log_net_error("Ошибка сети (подписка)", exc)
         return None
@@ -95,7 +104,7 @@ class CloudRelayClient:
         if not base_url:
             return False
 
-        hwid = hwid_mod.get_hwid()
+        hwid = hwid_mod.get_hwid().strip().lower()
         if not hwid:
             return False
 
@@ -109,7 +118,7 @@ class CloudRelayClient:
             resp = requests.post(
                 f"{base_url}/api/sync_commands",
                 json={"hwid": hwid, "chat_id": chat_id, "commands": commands},
-                timeout=8.0,
+                timeout=15.0,
                 verify=_SSL_VERIFY,
             )
             if resp.status_code == 200:
@@ -136,7 +145,7 @@ class CloudRelayClient:
             return True
 
         self._stop_event.clear()
-        self._last_sub_check = 0.0
+        self._last_sub_check = -60.0
         self._last_telemetry_sent = 0.0
         self._last_net_error = ""
         self._thread = threading.Thread(target=self._loop, name="PulseCloudRelay", daemon=True)
@@ -159,9 +168,9 @@ class CloudRelayClient:
         while not self._stop_event.is_set():
             try:
                 base_url = self._get_base_url()
-                hwid = hwid_mod.get_hwid()
+                hwid = hwid_mod.get_hwid().strip().lower()
                 if not base_url or not hwid:
-                    self._log(f"Ожидание настроек (URL={bool(base_url)}, HWID={bool(hwid)})", "warning")
+                    self._log(f"Ожидание настроек (URL={bool(base_url)}, HWID={bool(hwid)})", "error")
                     self._stop_event.wait(5.0)
                     continue
 
@@ -183,7 +192,7 @@ class CloudRelayClient:
                 resp = requests.get(
                     f"{base_url}/api/poll",
                     params={"hwid": hwid},
-                    timeout=8.0,
+                    timeout=15.0,
                     verify=_SSL_VERIFY,
                 )
                 if resp.status_code == 200:

@@ -62,9 +62,19 @@ class _PgConnWrapper:
         self._conn.close()
 
 
+from contextlib import nullcontext
+
+
+def _db_ctx() -> Any:
+    """Блокировка нужна только для SQLite; PostgreSQL сам потокобезопасен на отдельных соединениях."""
+    return nullcontext() if USE_POSTGRES else _db_lock
+
+
 def _get_conn() -> Any:
     if USE_POSTGRES:
-        return _PgConnWrapper(psycopg2.connect(DATABASE_URL, connect_timeout=10))
+        return _PgConnWrapper(
+            psycopg2.connect(DATABASE_URL, connect_timeout=10, options="-c statement_timeout=10000")
+        )
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
@@ -172,7 +182,7 @@ def _get_subscription_info(hwid: str) -> dict[str, Any]:
             "message": "Бессрочная лицензия",
         }
 
-    with _db_lock:
+    with _db_ctx():
         conn = _get_conn()
         try:
             row = conn.execute(
@@ -224,8 +234,8 @@ def _get_subscription_info(hwid: str) -> dict[str, Any]:
 
 def _extend_subscription(hwid: str, chat_id: str, days: int = SUBSCRIPTION_DAYS) -> dict[str, Any]:
     now = time.time()
-    clean = hwid.strip()
-    with _db_lock:
+    clean = hwid.strip().lower()
+    with _db_ctx():
         conn = _get_conn()
         try:
             row = conn.execute(
@@ -250,6 +260,7 @@ def _extend_subscription(hwid: str, chat_id: str, days: int = SUBSCRIPTION_DAYS)
                 (target_hwid, str(chat_id or ""), new_expires, now),
             )
             conn.commit()
+            print(f"[SUB] Extended {target_hwid} by {days}d (storage={'postgres' if USE_POSTGRES else 'sqlite'})", flush=True)
         finally:
             conn.close()
     return _get_subscription_info(clean)
@@ -260,22 +271,28 @@ def _is_hwid_allowed(hwid: str) -> bool:
 
 
 def _upsert_binding(hwid: str, chat_id: str | None = None, commands: list[str] | None = None) -> None:
-    with _db_lock:
+    clean = (hwid or "").strip().lower()
+    if not clean:
+        return
+    with _db_ctx():
         conn = _get_conn()
         try:
-            row = conn.execute("SELECT chat_id, commands_json FROM bindings WHERE hwid = ?", (hwid,)).fetchone()
+            row = conn.execute(
+                "SELECT hwid, chat_id, commands_json FROM bindings WHERE LOWER(hwid) = LOWER(?)",
+                (clean,),
+            ).fetchone()
             now = time.time()
             if row:
                 new_chat = chat_id if chat_id is not None else row["chat_id"]
                 new_cmds = json.dumps(commands, ensure_ascii=False) if commands is not None else row["commands_json"]
                 conn.execute(
                     "UPDATE bindings SET chat_id = ?, commands_json = ?, last_seen = ? WHERE hwid = ?",
-                    (new_chat, new_cmds, now, hwid),
+                    (new_chat, new_cmds, now, row["hwid"]),
                 )
             else:
                 conn.execute(
                     "INSERT INTO bindings (hwid, chat_id, commands_json, last_seen) VALUES (?, ?, ?, ?)",
-                    (hwid, chat_id or "", json.dumps(commands or [], ensure_ascii=False), now),
+                    (clean, chat_id or "", json.dumps(commands or [], ensure_ascii=False), now),
                 )
             conn.commit()
         finally:
@@ -283,7 +300,7 @@ def _upsert_binding(hwid: str, chat_id: str | None = None, commands: list[str] |
 
 
 def _get_hwid_by_chat(chat_id: str) -> sqlite3.Row | None:
-    with _db_lock:
+    with _db_ctx():
         conn = _get_conn()
         try:
             return conn.execute(
@@ -295,7 +312,7 @@ def _get_hwid_by_chat(chat_id: str) -> sqlite3.Row | None:
 
 
 def _enqueue_command(hwid: str, chat_id: str, command: str) -> int:
-    with _db_lock:
+    with _db_ctx():
         conn = _get_conn()
         try:
             if USE_POSTGRES:
@@ -823,7 +840,10 @@ def _handle_tg_update(update: dict[str, Any]) -> None:
             )
             return
         info = _extend_subscription(target_hwid, "", days=days)
-        _tg_send(chat_id, f"Выдано для {target_hwid}: {info['message']}")
+        if not info.get("active"):
+            _tg_send(chat_id, f"Ошибка сохранения подписки для {target_hwid}: {info['message']}")
+        else:
+            _tg_send(chat_id, f"Выдано для {target_hwid}: {info['message']}")
         return
 
     if lower.startswith("/bind "):
@@ -953,7 +973,8 @@ def _bot_poll_loop() -> None:
                 time.sleep(3.0)
         except requests.RequestException:
             time.sleep(3.0)
-        except Exception:
+        except Exception as exc:
+            print(f"[BOT ERROR] {exc}", flush=True)
             time.sleep(3.0)
 
 
